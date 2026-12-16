@@ -1,0 +1,45 @@
+[package]
+name = "nanoclimb"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/paradigmxyz/nanoclimb"
+description = "Automated clean-reset, qualitative plateau-referee, and parallel swarm optimization runner for nanocode"
+
+[[bin]]
+name = "nanoclimb"
+path = "src/main.rs"
+bench = false
+
+[lib]
+name = "nanoclimb"
+path = "src/lib.rs"
+bench = false
+
+# Uses only serde and serde_json so moving this crate to `bin/nanoclimb` inside the
+# nanocode workspace requires only switching these fields to `.workspace = true`.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.149", default-features = false, features = ["std", "float_roundtrip"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_const_for_fn = "warn"
+use_self = "warn"
+redundant_clone = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
