@@ -28,7 +28,7 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 12] = [
+const BOOLEAN_FLAGS: [&str; 14] = [
     "help",
     "version",
     "yes",
@@ -41,6 +41,8 @@ const BOOLEAN_FLAGS: [&str; 12] = [
     "hint-first-leg",
     "direct-tools",
     "code-mode",
+    "no-codesign",
+    "codesign",
 ];
 
 const VERSION_BANNER: &str = concat!("nanoclimb ", env!("CARGO_PKG_VERSION"));
@@ -65,6 +67,8 @@ options:
       --referee-thinking LVL       thinking level for stateless referee & stretch-hint calls (default: medium)
       --direct-tools               offer Edit,Write,Read,Bash directly (enabled by default)
       --code-mode                  use nanocode JS Code-Mode instead of direct native tools
+      --no-codesign                strip one-shot SWE prompt & wrap-up nudges in nanocode exec (enabled by default)
+      --codesign                   keep nanocode's default codesign prompt & finish-check additions
       --nc-arg ARG                 extra flag forwarded to nanocode exec (repeatable)
       --workers N                  parallel worker slots (default: 1; >1 runs asynchronous greedy swarm)
       --swarm-mode MODE            swarm topology: greedy (default, shared global best) or isolated (independent chains)
@@ -249,6 +253,11 @@ impl ParsedArgs {
                 "cannot set both --direct-tools and --code-mode".to_owned(),
             ));
         }
+        if self.flag("no-codesign") && self.flag("codesign") {
+            return Err(Error::Usage(
+                "cannot set both --no-codesign and --codesign".to_owned(),
+            ));
+        }
         let mut args = self.many("nc-arg");
         let already_sets_direct = args
             .iter()
@@ -256,6 +265,15 @@ impl ParsedArgs {
         if !self.flag("code-mode") && !already_sets_direct {
             args.push("--direct-tools".to_owned());
             args.push("Edit,Write,Read,Bash".to_owned());
+        }
+        let already_sets_codesign = args.iter().any(|arg| {
+            arg == "--no-codesign"
+                || arg.starts_with("--no-codesign=")
+                || arg == "--codesign"
+                || arg.starts_with("--codesign=")
+        });
+        if !self.flag("codesign") && !already_sets_codesign {
+            args.push("--no-codesign".to_owned());
         }
         Ok(args)
     }
@@ -366,6 +384,8 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "hint-first-leg",
         "direct-tools",
         "code-mode",
+        "no-codesign",
+        "codesign",
     ]
 }
 
@@ -377,6 +397,8 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "hint-first-leg",
         "direct-tools",
         "code-mode",
+        "no-codesign",
+        "codesign",
     ]
 }
 

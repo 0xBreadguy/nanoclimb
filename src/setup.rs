@@ -111,6 +111,7 @@ pub(crate) fn initialize_research_plan(
         model: opts.model,
         thinking: opts.thinking,
         ephemeral: true,
+        resume_session_id: None,
         extra_nc_args: opts.extra_nc_args,
         extra_path_dir: None,
         prior_cost: NanoUsd::ZERO,

@@ -311,7 +311,7 @@ fn isolated_home_strips_oauth_refresh_token_and_creates_readonly_copy() {
         r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
-assert "--ephemeral" in args
+assert "--ephemeral" not in args and "--no-codesign" in args, f"unexpected worker args: {args}"
 work_dir = args[args.index("-C") + 1]
 os.chdir(work_dir)
 _ = sys.stdin.read()
@@ -1962,6 +1962,255 @@ emit(20, "run.completed", {"status": "completed", "cost_usd": 36.0})
         (30.0..=48.0).contains(&total_spent),
         "live shared pool cap ($30) should halt 4x$36 workers near ~$32-$44 instead of $144, got ${total_spent}"
     );
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn no_codesign_default_and_referee_gated_resume_across_premature_worker_halts() {
+    let root = make_temp_dir("resume-and-codesign");
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+
+    // 1. Conflicting `--no-codesign` + `--codesign` must fail CLI validation cleanly:
+    let repo_opt = stage_sample_repo(&root.join("codesign-opt"));
+    let conflict = Command::new(bin)
+        .args([
+            "init",
+            "--cd",
+            repo_opt.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--codesign",
+            "--no-codesign",
+        ])
+        .output()
+        .expect("run conflicting codesign flags");
+    assert!(!conflict.status.success());
+
+    // 2. `--codesign` opt-in suppresses `--no-codesign`:
+    let mock_codesign = root.join("mock_codesign_optin.py");
+    fs::write(
+        &mock_codesign,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+assert "--no-codesign" not in args, f"--codesign opt-in failed to suppress --no-codesign: {args}"
+assert "--codesign" not in args, f"--codesign must not be forwarded literally to nanocode: {args}"
+os.chdir(args[args.index("-C") + 1])
+_ = sys.stdin.read()
+print(json.dumps({"protocol_version":1,"request_id":"rcs","seq":1,"type":"input.accepted","payload":{"session_id":"scs"}}), flush=True)
+print(json.dumps({"protocol_version":1,"request_id":"rcs","seq":2,"type":"run.completed","payload":{"status":"completed","cost_usd":0.10}}), flush=True)
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_codesign, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out_cs = Command::new(bin)
+        .args([
+            "--cd",
+            repo_opt.to_str().unwrap(),
+            "--nc",
+            mock_codesign.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--codesign",
+            "--no-referee",
+            "--legs",
+            "1",
+            "--yes",
+            "Minimize cycles",
+        ])
+        .output()
+        .expect("run --codesign opt-in test");
+    assert!(
+        out_cs.status.success(),
+        "--codesign run failed:\n{}",
+        String::from_utf8_lossy(&out_cs.stderr)
+    );
+
+    // 3. Multi-turn referee-gated `--resume` across premature worker exits + full cross-leg amnesia on reset:
+    let repo_res = stage_sample_repo(&root.join("resume-e2e"));
+    let mock_res = root.join("mock_resume_nc.py");
+    fs::write(
+        &mock_res,
+        r##"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+
+args = sys.argv[1:]
+assert "--no-codesign" in args, f"expected default --no-codesign in {args}"
+resume_id = args[args.index("--resume") + 1] if "--resume" in args else None
+ephemeral = "--ephemeral" in args
+os.chdir(args[args.index("-C") + 1])
+prompt = sys.stdin.read()
+
+def emit(seq, kind, payload):
+    print(json.dumps({"protocol_version":1,"request_id":"rres","seq":seq,"type":kind,"payload":payload}), flush=True)
+
+if "numeric stretch goal" in prompt:
+    assert ephemeral and resume_id is None
+    emit(1, "input.accepted", {"session_id":"s-hint","turn_id":"t1","item_id":"i1","kind":"prompt"})
+    emit(2, "assistant.message", {"model_call_index": 1, "text": '{"target": 75, "direction": "below", "hint": "go"}'})
+    emit(3, "run.completed", {"status": "completed", "cost_usd": 0.01})
+    sys.exit(0)
+
+if "Recommend `\"decision\": \"RESET\"` ONLY when BOTH are clearly true" in prompt:
+    assert ephemeral and resume_id is None
+    # Verify turn-boundary referee sees cumulative steps across Turn 1 AND Turn 2+!
+    assert "turn1_proto_step" in prompt, f"Turn 1 steps missing from cumulative referee prompt:\n{prompt}"
+    assert "eval#1" in prompt and "400 [NEW BEST]" in prompt, f"Turn 1 eval missing:\n{prompt}"
+    emit(1, "input.accepted", {"session_id":"s-ref","turn_id":"t1","item_id":"i1","kind":"prompt"})
+    if "TURN3_SWEEP_PLATEAU" in prompt:
+        reply = json.dumps({"plateau_score": 86, "decision": "RESET", "reason": "Exhausted local parameter tweaks at 92."})
+    else:
+        assert "turn2_arch_step" in prompt, f"Turn 2 steps missing from cumulative referee prompt:\n{prompt}"
+        assert "140 [NEW BEST]" in prompt, f"Turn 2 eval missing:\n{prompt}"
+        reply = json.dumps({"plateau_score": 22, "decision": "CONTINUE", "reason": "Just landed major architectural improvement to 140."})
+    emit(2, "assistant.message", {"model_call_index": 1, "text": reply})
+    emit(3, "run.completed", {"status": "completed", "cost_usd": 0.02})
+    sys.exit(0)
+
+# Worker execution:
+assert not ephemeral, "Worker turn must not pass --ephemeral so --resume works inside isolated NANOCODE_HOME"
+nc_home = pathlib.Path(os.environ["NANOCODE_HOME"])
+tmp_dir = pathlib.Path(os.environ["TMPDIR"])
+session_file = nc_home / "sim_session_state.json"
+draft_tmp = tmp_dir / "draft_pass.py"
+scratch_ws = pathlib.Path("scratch_notes.txt")
+src = pathlib.Path("solver.py").read_text()
+
+if "return 92" in src and resume_id is None:
+    # Leg 2 after Leg 1's plateau_reset: verify 100% cross-leg amnesia across NANOCODE_HOME, TMPDIR, and workspace!
+    assert not session_file.exists(), "NANOCODE_HOME session state leaked from Leg 1 into Leg 2!"
+    assert not draft_tmp.exists(), "TMPDIR scratch file leaked from Leg 1 into Leg 2!"
+    assert not scratch_ws.exists(), "Workspace scratch file leaked from Leg 1 into Leg 2!"
+    pathlib.Path("solver.py").write_text("def answer():\n    return 42\n\ndef cycles():\n    return 78\n")
+    subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    emit(1, "input.accepted", {"session_id":"sess-astra-leg2","turn_id":"t1","item_id":"i1","kind":"prompt"})
+    emit(2, "tool.call", {"call_id":"l2_1","tool":"Edit","arguments":{"file_path":"solver.py"}})
+    emit(3, "model.call.completed", {"call_index":1,"model":"gpt-6.3-astra","usage":{"input_tokens":12000,"output_tokens":300,"cost":41.8}})
+    emit(4, "run.completed", {"status":"completed","cost_usd":41.8})
+    sys.exit(0)
+
+if resume_id is None:
+    # Leg 1, Turn 1: premature exit after 4 tool calls (< MIN_CALLS_BEFORE_REFEREE = 8) and $3 spend!
+    assert not session_file.exists()
+    session_file.write_text(json.dumps({"turn": 1}))
+    draft_tmp.write_text("# in-leg tmp state\n")
+    scratch_ws.write_text("turn 1 notes\n")
+    pathlib.Path("solver.py").write_text("def answer():\n    return 42\n\ndef cycles():\n    return 400\n")
+    subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    emit(1, "input.accepted", {"session_id":"sess-astra-leg1","turn_id":"t1","item_id":"i1","kind":"prompt"})
+    seq = 2
+    for idx in range(4):
+        emit(seq, "tool.call", {"call_id":f"t1_{idx}","tool":"Bash","arguments":{"command":f"python3 turn1_proto_step.py {idx}"}})
+        seq += 1
+    emit(seq, "model.call.completed", {"call_index":1,"model":"gpt-6.3-astra","usage":{"input_tokens":15000,"output_tokens":400,"cost":3.0}})
+    emit(seq + 1, "run.completed", {"status":"completed","cost_usd":3.0})
+    sys.exit(0)
+
+assert resume_id == "sess-astra-leg1", f"expected --resume sess-astra-leg1, got {resume_id}"
+assert "still active with budget remaining" in prompt, f"unexpected continuation prompt: {prompt}"
+assert session_file.exists() and draft_tmp.exists() and scratch_ws.exists(), "in-leg state lost across --resume!"
+state = json.loads(session_file.read_text())
+turn_num = state["turn"] + 1
+session_file.write_text(json.dumps({"turn": turn_num}))
+
+emit(1, "input.accepted", {"session_id":"sess-astra-leg1","turn_id":f"t{turn_num}","item_id":"i1","kind":"prompt"})
+if turn_num == 2:
+    # Leg 1, Turn 2: 6 more tool calls (10 cumulative >= 8!), 20K tokens (< 25K 5% tick on 500K window so only turn-boundary referee fires!), improves 400 -> 140, halts early again!
+    pathlib.Path("solver.py").write_text("def answer():\n    return 42\n\ndef cycles():\n    return 140\n")
+    subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    seq = 2
+    for idx in range(6):
+        emit(seq, "tool.call", {"call_id":f"t2_{idx}","tool":"Bash","arguments":{"command":f"python3 turn2_arch_step.py {idx}"}})
+        seq += 1
+    emit(seq, "model.call.completed", {"call_index":1,"model":"gpt-6.3-astra","usage":{"input_tokens":20000,"output_tokens":500,"cost":4.0}})
+    emit(seq + 1, "run.completed", {"status":"completed","cost_usd":4.0})
+    sys.exit(0)
+
+# Leg 1, Turn 3: improves 140 -> 92, then sweeps 4 times and halts -> turn-boundary referee returns RESET (86 >= 80)!
+pathlib.Path("solver.py").write_text("def answer():\n    return 42\n\ndef cycles():\n    return 92\n")
+subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+seq = 2
+for idx in range(4):
+    emit(seq, "tool.call", {"call_id":f"t3_{idx}","tool":"Bash","arguments":{"command":f"python3 sweep.py {idx} # TURN3_SWEEP_PLATEAU"}})
+    seq += 1
+emit(seq, "model.call.completed", {"call_index":1,"model":"gpt-6.3-astra","usage":{"input_tokens":24000,"output_tokens":400,"cost":5.0}})
+emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
+"##,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_res, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out_res = Command::new(bin)
+        .args([
+            "--cd",
+            repo_res.to_str().unwrap(),
+            "--nc",
+            mock_res.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--unit",
+            "cycles",
+            "--model",
+            "gpt-6.3-astra",
+            "--code-mode",
+            "--leg-usd",
+            "42",
+            "--legs",
+            "2",
+            "--referee-interval-secs",
+            "0",
+            "--yes",
+            "Minimize cycles in solver.py",
+        ])
+        .output()
+        .expect("run referee-gated resume e2e test");
+    assert!(
+        out_res.status.success(),
+        "resume e2e failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_res.stdout),
+        String::from_utf8_lossy(&out_res.stderr)
+    );
+
+    let st = read_status_json(&repo_res);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(78.0));
+    let legs = st["completed_legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+
+    // Leg 1: 3 sub-turns via `--resume sess-astra-leg1`, 2 turn-boundary referee checks (step 10 CONTINUE, step 14 RESET),
+    // cumulative spend = $3 + $4 + $5 + 2 * $0.02 = $12.04, score progressed 1000 -> 400 -> 140 -> 92!
+    assert_eq!(legs[0]["turns"].as_u64(), Some(3));
+    assert_eq!(legs[0]["leg_best_score"].as_f64(), Some(92.0));
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("plateau_reset"));
+    assert_eq!(legs[0]["spent_usd"].as_str(), Some("12.04"));
+    let ref_checks = legs[0]["referee_checks"].as_array().unwrap();
+    assert_eq!(ref_checks.len(), 2);
+    assert_eq!(ref_checks[0]["tool_calls"].as_u64(), Some(10));
+    assert_eq!(ref_checks[0]["decision"].as_str(), Some("CONTINUE"));
+    assert_eq!(ref_checks[1]["tool_calls"].as_u64(), Some(14));
+    assert_eq!(ref_checks[1]["decision"].as_str(), Some("RESET"));
+
+    // Leg 2: inherited 92.0 with full cross-leg amnesia, reached 78.0 in 1 turn ($41.00 + $0.01 hint = $41.01, <= $0.99 left < min_continue):
+    assert_eq!(legs[1]["starting_score"].as_f64(), Some(92.0));
+    assert_eq!(legs[1]["leg_best_score"].as_f64(), Some(78.0));
+    assert_eq!(legs[1]["turns"].as_u64(), Some(1));
 
     drop(remove_tree_force(&root));
 }

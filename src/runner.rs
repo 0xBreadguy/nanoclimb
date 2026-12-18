@@ -51,6 +51,10 @@ const SLOT_RETRY_BACKOFF_MS: [u64; 10] = [
     200, 600, 1_500, 3_000, 6_000, 10_000, 15_000, 15_000, 15_000, 15_000,
 ];
 const DRAIN_EXIT_CODE: i32 = 75;
+const WORKER_CONTINUATION_PROMPT: &str = "\
+This optimization session is still active with budget remaining—do not wrap up or summarize yet. \
+Continue working to improve the verified score further, and run `nanoclimb-eval` whenever you have \
+a new candidate to test and checkpoint.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LegRecord {
@@ -845,6 +849,7 @@ struct ExecutedLeg {
     hint_tier: Option<HintTier>,
     target_hint: Option<f64>,
     model_label: String,
+    turns: u32,
     total_leg_spent: NanoUsd,
     stop_reason: String,
     referee_checks: Vec<RefereeCheckRecord>,
@@ -898,6 +903,7 @@ fn execute_assigned_leg(
                 hint_tier,
                 target_hint,
                 model_label: chosen_model.unwrap_or("default").to_owned(),
+                turns: 0,
                 total_leg_spent: hint_cost,
                 stop_reason: "budget_reached".to_owned(),
                 referee_checks: Vec::new(),
@@ -911,6 +917,7 @@ fn execute_assigned_leg(
             hint_tier,
             target_hint,
             model_label: chosen_model.unwrap_or("default").to_owned(),
+            turns: 0,
             total_leg_spent: hint_cost,
             stop_reason: "budget_reached".to_owned(),
             referee_checks: Vec::new(),
@@ -958,7 +965,7 @@ fn execute_assigned_leg(
     );
     drop(remove_tree_force(&staged.leg_root));
 
-    let (worker_and_ref_spent, stop_reason, referee_checks) = match exec_res {
+    let (worker_and_ref_spent, stop_reason, referee_checks, turns) = match exec_res {
         Ok(ok) => ok,
         Err(err) => {
             if let Some((_, ref dir, _)) = verified_best {
@@ -973,6 +980,7 @@ fn execute_assigned_leg(
         hint_tier,
         target_hint,
         model_label: chosen_model.unwrap_or("default").to_owned(),
+        turns,
         total_leg_spent: hint_cost.saturating_add(worker_and_ref_spent),
         stop_reason,
         referee_checks,
@@ -1176,7 +1184,7 @@ fn complete_assigned_leg(
         incumbent_after: guard.state.incumbent_score,
         improved_island,
         improved_incumbent: improved_global,
-        turns: 1,
+        turns: executed.turns,
         spent_usd: executed.total_leg_spent,
         stop_reason: executed.stop_reason,
         referee_checks: executed.referee_checks,
@@ -1331,11 +1339,12 @@ fn execute_single_leg_turn(
     hint_cost: NanoUsd,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
-) -> Result<(NanoUsd, String, Vec<RefereeCheckRecord>)> {
+) -> Result<(NanoUsd, String, Vec<RefereeCheckRecord>, u32)> {
     let log_path = opts
         .state_dir
         .join("logs")
         .join(format!("leg-{:04}.jsonl", ctx.leg_number));
+    let leg_started = Instant::now();
 
     let mut ref_state = LiveRefereeState {
         leg_number: ctx.leg_number,
@@ -1353,73 +1362,210 @@ fn execute_single_leg_turn(
         consecutive_stalls: ctx.consecutive_stalls,
         wall_interval_secs: opts.referee_wall_interval_secs,
         threshold: ctx.plateau_threshold,
+        leg_started,
+        turn_time_offset_secs: 0.0,
+        prior_steps: Vec::new(),
+        last_observed_model: None,
         peak_ctx: 0,
         last_check_ctx: 0,
         last_check_steps: 0,
-        last_check_time: Instant::now(),
+        last_check_time: leg_started,
         checks: Vec::new(),
         referee_spent: NanoUsd::ZERO,
     };
 
-    let prompt = build_worker_prompt(plan, starting_score, ctx.target);
-    let hook_opt = opts.referee_enabled.then_some(&mut ref_state);
+    let initial_prompt = build_worker_prompt(plan, starting_score, ctx.target);
     let pool_watch = live_budget.map(|budget| PoolBudgetWatch {
         budget,
         slot_idx: ctx.slot_idx,
         base_leg_cost: hint_cost,
     });
-    let mut req = AgentTurnRequest {
-        nc_bin: opts.nc_bin,
-        work_dir: &ctx.work_dir,
-        isolated_home: Some(&ctx.isolated_home),
-        worker_slot: Some(ctx.slot_idx),
-        prompt: &prompt,
-        model: ctx.model,
-        thinking: opts.thinking,
-        ephemeral: true,
-        extra_nc_args: opts.extra_nc_args,
-        extra_path_dir: Some(&ctx.bin_dir),
-        prior_cost: NanoUsd::ZERO,
-        cost_cap: Some(ctx.leg_cap),
-        pool_budget: pool_watch,
-        timeout_secs: opts.leg_timeout_secs,
-        event_log_path: Some(&log_path),
-        referee_hook: hook_opt,
-    };
-    let outcome = run_agent_turn(&mut req)?;
-    if outcome.stop_reason == StopReason::Completed
-        && outcome.exit_code.is_some_and(|code| code != 0)
-        && outcome.telemetry.model_calls() == 0
-        && outcome.telemetry.tool_calls() == 0
-    {
-        return Err(Error::AgentFailed {
-            phase: "worker",
-            detail: format!(
-                "nanocode exec exited with {:?}: {}",
-                outcome.exit_code, outcome.stderr_tail
-            ),
-        });
-    }
+    let min_continue_nano = ABS_MIN_NEW_LEG_NANO.min(ctx.leg_cap.nano() / 4);
 
-    let total_spent = outcome
-        .telemetry
-        .cost()
-        .saturating_add(ref_state.referee_spent);
-    let stop_reason = if outcome.stop_reason == StopReason::PlateauReset {
-        "plateau_reset"
-    } else if outcome.stop_reason == StopReason::BudgetReached || total_spent >= ctx.leg_cap {
-        "budget_reached"
-    } else if outcome.stop_reason == StopReason::TimedOut {
-        "timeout"
-    } else if outcome.telemetry.terminal_status() == Some("failed")
-        || outcome.exit_code.is_some_and(|code| code != 0)
-    {
-        "turn_error_reset"
-    } else {
-        "completed"
+    let mut cumulative_worker_spent = NanoUsd::ZERO;
+    let mut cumulative_telemetry_elapsed = 0.0_f64;
+    let mut session_id: Option<String> = None;
+    let mut turns_executed: u32 = 0;
+
+    let stop_reason = loop {
+        let elapsed_wall = leg_started.elapsed().as_secs();
+        if elapsed_wall >= opts.leg_timeout_secs {
+            break "timeout";
+        }
+        let remaining_timeout_secs = opts.leg_timeout_secs.saturating_sub(elapsed_wall).max(1);
+        ref_state.turn_time_offset_secs = leg_started
+            .elapsed()
+            .as_secs_f64()
+            .max(cumulative_telemetry_elapsed);
+
+        let is_resumed_turn = turns_executed > 0;
+        let turn_prompt = if is_resumed_turn {
+            WORKER_CONTINUATION_PROMPT
+        } else {
+            initial_prompt.as_str()
+        };
+        let resume_arg = if is_resumed_turn {
+            session_id.as_deref()
+        } else {
+            None
+        };
+        let hook_opt = opts.referee_enabled.then_some(&mut ref_state);
+        let mut req = AgentTurnRequest {
+            nc_bin: opts.nc_bin,
+            work_dir: &ctx.work_dir,
+            isolated_home: Some(&ctx.isolated_home),
+            worker_slot: Some(ctx.slot_idx),
+            prompt: turn_prompt,
+            model: ctx.model,
+            thinking: opts.thinking,
+            ephemeral: false,
+            resume_session_id: resume_arg,
+            extra_nc_args: opts.extra_nc_args,
+            extra_path_dir: Some(&ctx.bin_dir),
+            prior_cost: cumulative_worker_spent,
+            cost_cap: Some(ctx.leg_cap),
+            pool_budget: pool_watch,
+            timeout_secs: remaining_timeout_secs,
+            event_log_path: Some(&log_path),
+            referee_hook: hook_opt,
+        };
+        let outcome = run_agent_turn(&mut req)?;
+        if !is_resumed_turn
+            && outcome.stop_reason == StopReason::Completed
+            && outcome.exit_code.is_some_and(|code| code != 0)
+            && outcome.telemetry.model_calls() == 0
+            && outcome.telemetry.tool_calls() == 0
+        {
+            return Err(Error::AgentFailed {
+                phase: "worker",
+                detail: format!(
+                    "nanocode exec exited with {:?}: {}",
+                    outcome.exit_code, outcome.stderr_tail
+                ),
+            });
+        }
+
+        turns_executed = turns_executed.saturating_add(1);
+        cumulative_worker_spent = cumulative_worker_spent.saturating_add(outcome.telemetry.cost());
+        if session_id.is_none()
+            && let Some(sid) = outcome.telemetry.session_id().filter(|s| !s.is_empty())
+        {
+            session_id = Some(sid.to_owned());
+        }
+        if ref_state.last_observed_model.is_none()
+            && let Some(obs) = outcome.telemetry.observed_model()
+        {
+            ref_state.last_observed_model = Some(obs.to_owned());
+        }
+        let base_offset = ref_state.turn_time_offset_secs;
+        for step in outcome.telemetry.steps() {
+            let mut shifted = step.clone();
+            shifted.at_secs += base_offset;
+            ref_state.prior_steps.push(shifted);
+        }
+        cumulative_telemetry_elapsed = base_offset + outcome.telemetry.elapsed_secs();
+
+        let mut total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
+        if let Some(lb) = live_budget {
+            lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
+        }
+
+        if outcome.stop_reason == StopReason::PlateauReset {
+            break "plateau_reset";
+        }
+        if outcome.stop_reason == StopReason::BudgetReached
+            || total_spent >= ctx.leg_cap
+            || live_budget.is_some_and(LivePoolBudget::refresh_and_exceeded)
+        {
+            break "budget_reached";
+        }
+        if outcome.stop_reason == StopReason::TimedOut
+            || leg_started.elapsed().as_secs() >= opts.leg_timeout_secs
+        {
+            break "timeout";
+        }
+        if outcome.exit_code == Some(DRAIN_EXIT_CODE) {
+            break "completed";
+        }
+        if outcome.telemetry.terminal_status() == Some("failed")
+            || outcome.telemetry.run_error().is_some()
+            || outcome.exit_code.is_some_and(|code| code != 0)
+        {
+            break "turn_error_reset";
+        }
+
+        if !opts.referee_enabled || session_id.is_none() {
+            break "completed";
+        }
+        if !is_resumed_turn
+            && outcome.telemetry.model_calls() == 0
+            && outcome.telemetry.tool_calls() == 0
+        {
+            break "completed";
+        }
+        if is_resumed_turn && outcome.telemetry.tool_calls() == 0 {
+            break "completed";
+        }
+        if ctx.leg_cap.saturating_sub(total_spent).nano() <= min_continue_nano {
+            break "completed";
+        }
+
+        let should_reset = ref_state.evaluate_turn_boundary_reset(
+            outcome.telemetry.live_context_tokens(),
+            cumulative_telemetry_elapsed,
+        );
+        total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
+        if let Some(lb) = live_budget {
+            lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
+        }
+        if should_reset {
+            break "plateau_reset";
+        }
+        if total_spent >= ctx.leg_cap
+            || live_budget.is_some_and(LivePoolBudget::refresh_and_exceeded)
+        {
+            break "budget_reached";
+        }
+
+        log_leg_resume(
+            ctx,
+            turns_executed,
+            ref_state.prior_steps.len(),
+            total_spent,
+            log_lock,
+        );
     };
 
-    Ok((total_spent, stop_reason.to_owned(), ref_state.checks))
+    let total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
+    Ok((
+        total_spent,
+        stop_reason.to_owned(),
+        ref_state.checks,
+        turns_executed.max(1),
+    ))
+}
+
+fn log_leg_resume(
+    ctx: &StagedLeg<'_>,
+    turns_executed: u32,
+    total_steps: usize,
+    spent_so_far: NanoUsd,
+    log_lock: &Arc<Mutex<()>>,
+) {
+    let _guard = log_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut stderr = std::io::stderr();
+    drop(writeln!(
+        stderr,
+        "nanoclimb: leg {:02} (island {:02}) turn {} ended early ({} steps, {}/{}) -> resuming session",
+        ctx.leg_number,
+        ctx.island_id,
+        turns_executed,
+        total_steps,
+        spent_so_far.display_cents(),
+        ctx.leg_cap.display_cents(),
+    ));
 }
 
 fn leg_checkpoint_root(state_dir: &Path, leg_number: u32) -> PathBuf {

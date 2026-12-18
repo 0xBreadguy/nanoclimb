@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate::{
-    cost::{NanoUsd, TurnTelemetry, default_context_window_tokens},
+    cost::{NanoUsd, StepDigest, TurnTelemetry, default_context_window_tokens},
     error::{Error, Result},
     eval::{configure_process_group, tail_chars, terminate_process_group},
     plan::Plan,
@@ -58,6 +58,10 @@ pub(crate) struct LiveRefereeState<'a> {
     pub(crate) consecutive_stalls: u32,
     pub(crate) wall_interval_secs: u64,
     pub(crate) threshold: u8,
+    pub(crate) leg_started: Instant,
+    pub(crate) turn_time_offset_secs: f64,
+    pub(crate) prior_steps: Vec<StepDigest>,
+    pub(crate) last_observed_model: Option<String>,
     pub(crate) peak_ctx: u64,
     pub(crate) last_check_ctx: u64,
     pub(crate) last_check_steps: usize,
@@ -146,6 +150,20 @@ impl LivePoolBudget {
         self.committed_nano
             .store(new_total_committed.nano(), Ordering::Release);
     }
+
+    pub(crate) fn refresh_and_exceeded(&self) -> bool {
+        let mut pool_cap = self.cap_nano.load(Ordering::Acquire);
+        if pool_cap < u64::MAX && self.total_live_nano() >= pool_cap {
+            if let Ok(disk_plan) = load_plan(&self.state_dir)
+                && let Some(disk_cap) = disk_plan.total_budget_usd
+            {
+                pool_cap = disk_cap.nano();
+                self.cap_nano.store(pool_cap, Ordering::Release);
+            }
+            return self.total_live_nano() >= pool_cap;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +182,7 @@ pub(crate) struct AgentTurnRequest<'a, 'h, 'r> {
     pub(crate) model: Option<&'a str>,
     pub(crate) thinking: Option<&'a str>,
     pub(crate) ephemeral: bool,
+    pub(crate) resume_session_id: Option<&'a str>,
     pub(crate) extra_nc_args: &'a [String],
     pub(crate) extra_path_dir: Option<&'a Path>,
     pub(crate) prior_cost: NanoUsd,
@@ -298,6 +317,9 @@ fn build_exec_command(req: &AgentTurnRequest<'_, '_, '_>) -> Command {
         .arg(req.work_dir);
     if req.ephemeral {
         command.arg("--ephemeral");
+    }
+    if let Some(session_id) = req.resume_session_id.filter(|val| !val.is_empty()) {
+        command.arg("--resume").arg(session_id);
     }
     if let Some(model) = req.model.filter(|val| !val.is_empty()) {
         command.arg("--model").arg(model);
@@ -466,21 +488,87 @@ fn exceeded_cost_cap(req: &AgentTurnRequest<'_, '_, '_>, telemetry: &TurnTelemet
     if req.cost_cap.is_some_and(|cap| worker_and_ref >= cap) {
         return true;
     }
-    if let Some(watch) = req.pool_budget {
-        let mut pool_cap = watch.budget.cap_nano.load(Ordering::Acquire);
-        if pool_cap < u64::MAX && watch.budget.total_live_nano() >= pool_cap {
-            if let Ok(disk_plan) = load_plan(&watch.budget.state_dir)
-                && let Some(disk_cap) = disk_plan.total_budget_usd
-            {
-                pool_cap = disk_cap.nano();
-                watch.budget.cap_nano.store(pool_cap, Ordering::Release);
-            }
-            if watch.budget.total_live_nano() >= pool_cap {
-                return true;
-            }
-        }
+    if let Some(watch) = req.pool_budget
+        && watch.budget.refresh_and_exceeded()
+    {
+        return true;
     }
     false
+}
+
+impl LiveRefereeState<'_> {
+    pub(crate) fn evaluate_turn_boundary_reset(
+        &mut self,
+        live_ctx: u64,
+        cumulative_telemetry_elapsed: f64,
+    ) -> bool {
+        if live_ctx > self.peak_ctx {
+            self.peak_ctx = live_ctx;
+        }
+        let total_steps = self.prior_steps.len();
+        if total_steps < MIN_CALLS_BEFORE_REFEREE {
+            return false;
+        }
+        let effective_model = self.model.or(self.last_observed_model.as_deref());
+        let ctx_window = self
+            .context_window_override
+            .unwrap_or_else(|| default_context_window_tokens(effective_model));
+        let min_ctx = min_context_tokens_before_referee(ctx_window, self.consecutive_stalls);
+        if self.peak_ctx < min_ctx {
+            return false;
+        }
+        if total_steps <= self.last_check_steps {
+            return false;
+        }
+        let reported_ctx = if live_ctx > 0 {
+            self.last_check_ctx = live_ctx;
+            live_ctx
+        } else {
+            self.last_check_ctx
+        };
+        self.last_check_steps = total_steps;
+        let elapsed_secs = self
+            .leg_started
+            .elapsed()
+            .as_secs_f64()
+            .max(cumulative_telemetry_elapsed);
+        let steps_snapshot = self.prior_steps.clone();
+        self.run_referee_evaluation(None, &steps_snapshot, reported_ctx, elapsed_secs)
+    }
+
+    fn run_referee_evaluation(
+        &mut self,
+        telemetry_model: Option<&str>,
+        steps: &[StepDigest],
+        live_ctx: u64,
+        elapsed_secs: f64,
+    ) -> bool {
+        let effective_model = self
+            .model
+            .or(telemetry_model)
+            .or(self.last_observed_model.as_deref());
+        let referee_scratch = self.host_leg_dir.join("referee_tmp");
+        let (record, should_reset) = evaluate_two_gate_referee(&RefereeEvalParams {
+            nc_bin: self.nc_bin,
+            host_scratch_parent: &referee_scratch,
+            eval_events_dir: self.eval_events_dir,
+            plan: self.plan,
+            starting_score: self.starting_score,
+            model: effective_model,
+            thinking: self.thinking,
+            extra_nc_args: self.extra_nc_args,
+            steps,
+            live_context_tokens: live_ctx,
+            elapsed_secs,
+            threshold: self.threshold,
+        });
+        self.last_check_time = Instant::now();
+        self.referee_spent = self.referee_spent.saturating_add(record.check_cost_usd);
+        append_live_referee_event(self.host_leg_dir, &record);
+        log_live_referee_check(self, &record, should_reset);
+        self.checks.push(record);
+        should_reset
+    }
 }
 
 fn maybe_trigger_referee_reset(
@@ -492,8 +580,13 @@ fn maybe_trigger_referee_reset(
     let Some(hook) = req.referee_hook.as_deref_mut() else {
         return false;
     };
-    let steps = telemetry.steps();
-    let total_steps = steps.len();
+    if let Some(obs) = telemetry.observed_model()
+        && hook.last_observed_model.is_none()
+    {
+        hook.last_observed_model = Some(obs.to_owned());
+    }
+    let current_steps = telemetry.steps();
+    let total_steps = hook.prior_steps.len() + current_steps.len();
     if total_steps < MIN_CALLS_BEFORE_REFEREE {
         return false;
     }
@@ -501,7 +594,10 @@ fn maybe_trigger_referee_reset(
     if live_ctx > hook.peak_ctx {
         hook.peak_ctx = live_ctx;
     }
-    let effective_model = hook.model.or_else(|| telemetry.observed_model());
+    let effective_model = hook
+        .model
+        .or_else(|| telemetry.observed_model())
+        .or(hook.last_observed_model.as_deref());
     let ctx_window = hook
         .context_window_override
         .unwrap_or_else(|| default_context_window_tokens(effective_model));
@@ -531,31 +627,33 @@ fn maybe_trigger_referee_reset(
     }
     hook.last_check_steps = total_steps;
 
-    let elapsed_secs = started
+    let elapsed_secs = hook
+        .leg_started
         .elapsed()
         .as_secs_f64()
-        .max(telemetry.elapsed_secs());
-    let referee_scratch = hook.host_leg_dir.join("referee_tmp");
-    let (record, should_reset) = evaluate_two_gate_referee(&RefereeEvalParams {
-        nc_bin: hook.nc_bin,
-        host_scratch_parent: &referee_scratch,
-        eval_events_dir: hook.eval_events_dir,
-        plan: hook.plan,
-        starting_score: hook.starting_score,
-        model: effective_model,
-        thinking: hook.thinking,
-        extra_nc_args: hook.extra_nc_args,
-        steps,
-        live_context_tokens: live_ctx,
+        .max(hook.turn_time_offset_secs + started.elapsed().as_secs_f64())
+        .max(hook.turn_time_offset_secs + telemetry.elapsed_secs());
+    let combined_storage: Vec<StepDigest>;
+    let steps_slice: &[StepDigest] =
+        if hook.prior_steps.is_empty() && hook.turn_time_offset_secs == 0.0 {
+            current_steps
+        } else {
+            let mut merged = Vec::with_capacity(total_steps);
+            merged.extend_from_slice(&hook.prior_steps);
+            for step in current_steps {
+                let mut shifted = step.clone();
+                shifted.at_secs += hook.turn_time_offset_secs;
+                merged.push(shifted);
+            }
+            combined_storage = merged;
+            &combined_storage
+        };
+    hook.run_referee_evaluation(
+        telemetry.observed_model(),
+        steps_slice,
+        live_ctx,
         elapsed_secs,
-        threshold: hook.threshold,
-    });
-    hook.last_check_time = Instant::now();
-    hook.referee_spent = hook.referee_spent.saturating_add(record.check_cost_usd);
-    append_live_referee_event(hook.host_leg_dir, &record);
-    log_live_referee_check(hook, &record, should_reset);
-    hook.checks.push(record);
-    should_reset
+    )
 }
 
 fn append_live_referee_event(host_leg_dir: &Path, record: &RefereeCheckRecord) {

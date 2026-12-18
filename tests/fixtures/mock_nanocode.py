@@ -11,6 +11,8 @@ args = sys.argv[1:]
 assert args[0] == "exec"
 work_dir = "."
 ephemeral = False
+no_codesign = False
+resume_id = None
 i = 1
 while i < len(args):
     if args[i] == "-C":
@@ -19,12 +21,23 @@ while i < len(args):
     elif args[i] == "--ephemeral":
         ephemeral = True
         i += 1
+    elif args[i] == "--no-codesign":
+        no_codesign = True
+        i += 1
+    elif args[i] == "--resume":
+        resume_id = args[i + 1]
+        i += 2
     elif args[i] in ("--model", "--thinking", "--direct-tools", "--claude-orchestration"):
         i += 2
     else:
         i += 1
 
-assert ephemeral, "V3 runs every leg and stateless helper with --ephemeral!"
+assert no_codesign, f"nanoclimb should pass --no-codesign by default, got args={args}"
+is_worker_turn = os.environ.get("NC_WORKER_SLOT") is not None
+if is_worker_turn:
+    assert not ephemeral, "Worker turns run inside disposable per-leg NANOCODE_HOME without --ephemeral so --resume works!"
+else:
+    assert ephemeral and resume_id is None, "Stateless helper calls must run with --ephemeral and without --resume!"
 has_direct_flag = "--direct-tools" in args
 if has_direct_flag:
     assert (
@@ -42,13 +55,16 @@ assert not os.path.exists(".git"), ".git leaked into agent workspace"
 assert not os.path.exists(".nanoclimb"), ".nanoclimb leaked into agent workspace"
 assert not os.path.exists(".claude"), ".claude leaked into agent workspace"
 
-# Invariant 2: NANOCODE_HOME and CLAUDE_CONFIG_DIR must be isolated per leg (zero persistent memory!).
+# Invariant 2: NANOCODE_HOME and CLAUDE_CONFIG_DIR must be isolated per leg (zero persistent memory across resets!).
 nc_home = os.environ.get("NANOCODE_HOME", "")
 cl_home = os.environ.get("CLAUDE_CONFIG_DIR", "")
 assert nc_home and os.path.isdir(nc_home), f"NANOCODE_HOME not isolated: {nc_home}"
 assert cl_home and os.path.isdir(cl_home), f"CLAUDE_CONFIG_DIR not isolated: {cl_home}"
-assert not os.path.exists(os.path.join(nc_home, "MEMORY_POISON.md")), "NANOCODE_HOME memory leaked across reset!"
-assert not os.path.exists(os.path.join(cl_home, "projects")), "CLAUDE_CONFIG_DIR projects memory leaked across reset!"
+if resume_id is None:
+    assert not os.path.exists(os.path.join(nc_home, "MEMORY_POISON.md")), "NANOCODE_HOME memory leaked across reset!"
+    assert not os.path.exists(os.path.join(cl_home, "projects")), "CLAUDE_CONFIG_DIR projects memory leaked across reset!"
+else:
+    assert os.path.exists(os.path.join(nc_home, "MEMORY_POISON.md")), "in-leg NANOCODE_HOME state lost during --resume!"
 
 
 def emit(seq, kind, payload):
@@ -159,14 +175,22 @@ if "nanoclimb_setup.json" in prompt:
     sys.exit(0)
 
 # 4. Worker leg execution: verify sandbox invariants!
-assert not os.path.exists("scratch_sa_tuner.py"), "scratch tuner survived across leg reset!"
-assert not os.path.exists("results.tsv"), "results.tsv survived across leg reset!"
+if resume_id is None:
+    assert not os.path.exists("scratch_sa_tuner.py"), "scratch tuner survived across leg reset!"
+    assert not os.path.exists("results.tsv"), "results.tsv survived across leg reset!"
+else:
+    assert os.path.exists("scratch_sa_tuner.py"), "in-leg scratch file missing during --resume!"
+    assert os.path.exists("results.tsv"), "in-leg results.tsv missing during --resume!"
 
 parent = pathlib.Path(work_dir).parent
 assert not (parent / "referee_events.jsonl").exists(), "referee_events.jsonl leaked into leg_root!"
 assert not (parent / "referee_tmp").exists(), "referee_tmp leaked into leg_root!"
 assert not (parent / "eval_spec.json").exists(), "eval_spec.json leaked into leg_root!"
 assert not (parent / "base").exists(), "base snapshot leaked into leg_root!"
+
+if resume_id is not None:
+    emit(2, "run.completed", {"status": "completed", "cost_usd": 1.0, "cost_status": "reported_by_provider"})
+    sys.exit(0)
 
 open(os.path.join(nc_home, "MEMORY_POISON.md"), "w").write("Impossible below 951!\n")
 os.makedirs(os.path.join(cl_home, "projects", "p1", "memory"), exist_ok=True)

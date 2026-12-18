@@ -2,7 +2,7 @@
 
 Automated clean-reset, qualitative Two-Gate plateau-referee, and asynchronous parallel swarm optimization runner for [`nanocode`](https://github.com/nanocodexyz/nanocode).
 
-NanoClimb turns any repository with an objective numeric evaluator into an autonomous single-agent or multi-worker optimization loop (`nanoclimb init` + `nanoclimb run`), driving `nanocode exec --json --ephemeral --no-subagents` while enforcing clean-artifact amnesia, host-isolated ground-truth evaluation, tiered numeric stretch targets, and qualitative plateau resets.
+NanoClimb turns any repository with an objective numeric evaluator into an autonomous single-agent or multi-worker optimization loop (`nanoclimb init` + `nanoclimb run`), driving `nanocode exec --json --no-codesign --no-subagents` while enforcing clean-artifact amnesia across leg resets, referee-gated `--resume` continuation on premature turn exits, host-isolated ground-truth evaluation, tiered numeric stretch targets, and qualitative plateau resets.
 
 ---
 
@@ -38,9 +38,9 @@ Host State (.nanoclimb/ — strictly outside worker leg_root)
 1. **Zero-Proxy Setup & Host-Isolated `nanoclimb-eval` IPC**:
    - When `--keep`, `--eval`, and `--min` / `--max` are passed to `nanoclimb init`, setup is 100% deterministic with zero LLM calls and zero agent-authored benchmark scripts. When omitted on an unfamiliar repo, a guarded Setup Agent wraps the repository's existing test command verbatim into a `0555` read-only judge script.
    - Inside a leg, `base/`, `eval_spec.json`, `best_candidate/`, and `referee_events.jsonl` live strictly outside `leg_root`. Workers invoke `nanoclimb-eval [optional_candidate_path]` (which also evaluates out-of-tree `/tmp/candidate.py` files or directories non-destructively without overwriting the working copy). Requests cross a minimal IPC channel to `WorkerEvalServer` on the host, which evaluates in a fresh throwaway tree, atomically checkpoints any new session best, and promotes breakthroughs into the global swarm seed registry **mid-leg** while the discovering worker continues running.
-2. **Total Workspace, `HOME`, `/tmp`, and OAuth Isolation (`1 Leg = 1 Ephemeral Turn`)**:
-   - Every leg runs as one `nanocode exec --json --no-subagents --ephemeral` invocation inside a fresh workspace copy stripped of `.git`, `.nanoclimb`, `.claude`, `.nanocode`, `.agents`, `nohup.out`, experiment ledgers, and scratch scripts.
-   - `stage_isolated_agent_home` stages a disposable per-leg `NANOCODE_HOME`, `CLAUDE_CONFIG_DIR`, and `TMPDIR` containing **only** read-only (`0444`) regular-file copies of auth credentials—never symlinks to mutable host files—with single-use OAuth `refreshToken` fields stripped whenever an `accessToken` is present so concurrent workers cannot trigger OAuth refresh-token rotation races.
+2. **Total Workspace, `HOME`, `/tmp`, and OAuth Isolation + Referee-Gated `--resume` Continuation**:
+   - Every leg runs inside a fresh workspace copy stripped of `.git`, `.nanoclimb`, `.claude`, `.nanocode`, `.agents`, `nohup.out`, experiment ledgers, and scratch scripts, with `--no-codesign` enabled by default (`--codesign` to opt back in) so one-shot SWE wrap-up nudges do not cause models to clean up scratch files and halt prematurely after a single verification.
+   - `stage_isolated_agent_home` stages a disposable per-leg `NANOCODE_HOME`, `CLAUDE_CONFIG_DIR`, and `TMPDIR` (wiped completely on every leg reset) containing **only** read-only (`0444`) regular-file copies of auth credentials—never symlinks to mutable host files—with single-use OAuth `refreshToken` fields stripped whenever an `accessToken` is present so concurrent workers cannot trigger OAuth refresh-token rotation races. If a worker voluntarily wraps up a turn early while leg/pool budget remains, NanoClimb consults the Two-Gate Referee and either ends the leg immediately (`RESET >= threshold`) or resumes the same in-leg session via `nanocode exec --resume <session_id>`.
 3. **Multi-Aggression Stateless Numeric Stretch Targets**:
    - Leg 1 from an unoptimized starter baseline runs unhinted (`--hint-first-leg` overrides this when starting from pre-optimized seeds).
    - Subsequent resets run a stateless same-model stretch-hint call that sees only the task summary and verified score trajectory and emits **one concrete numeric target** with zero algorithmic prose.
@@ -122,6 +122,7 @@ usage:
 | `--thinking LEVEL` | `nanocode` default | Thinking effort forwarded to worker `nanocode exec` |
 | `--referee-thinking LVL` | `medium` | Thinking effort for stateless referee & stretch-hint calls |
 | `--direct-tools` / `--code-mode` | `--direct-tools` | Offer `Edit,Write,Read,Bash` natively vs. `nanocode` JS Code-Mode |
+| `--no-codesign` / `--codesign` | `--no-codesign` | Strip `nanocode` one-shot SWE prompt & wrap-up nudges vs. keeping `codesign` mode |
 | `--workers N` | `1` | Parallel worker slots (`>1` runs asynchronous greedy global-best swarm) |
 | `--swarm-mode MODE` | `greedy` | `greedy` (shared global best + mid-leg promotion) or `isolated` (independent chains) |
 | `--seed-dir DIR` | — | Verify and seed worker slot lineages from external checkpoint directories (repeatable) |
