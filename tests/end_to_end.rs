@@ -221,6 +221,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
         improved: true,
         elapsed_secs: Some(2_550.0),
         heldout_passed: None,
+        failed: false,
     }];
     let ref_prompt = build_two_gate_referee_prompt(&plan, 887.0, &evals, &steps_vec, 4_320.0);
     assert!(ref_prompt.contains("(elapsed wall-clock: 72.0m)"));
@@ -238,18 +239,21 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             improved: true,
             elapsed_secs: Some(600.0),
             heldout_passed: None,
+            failed: false,
         },
         LoggedEvalEvent {
             score: 884.0,
             improved: false,
             elapsed_secs: Some(900.0),
             heldout_passed: None,
+            failed: false,
         },
         LoggedEvalEvent {
             score: 882.0,
             improved: true,
             elapsed_secs: Some(1_800.0),
             heldout_passed: None,
+            failed: false,
         },
     ];
     for i in 0..20 {
@@ -258,6 +262,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             improved: false,
             elapsed_secs: Some(1_920.0 + f64::from(i) * 60.0),
             heldout_passed: None,
+            failed: false,
         });
     }
     let long_prompt = build_two_gate_referee_prompt(&plan, 887.0, &many_evals, &steps_vec, 4_320.0);
@@ -291,6 +296,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             improved: true,
             elapsed_secs: Some(300.0 + f64::from(i) * 120.0),
             heldout_passed: None,
+            failed: false,
         });
     }
     for i in 0..10 {
@@ -299,6 +305,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             improved: false,
             elapsed_secs: Some(1_800.0 + f64::from(i) * 60.0),
             heldout_passed: None,
+            failed: false,
         });
     }
     let staircase_prompt =
@@ -338,7 +345,8 @@ cl_dir = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
 cred_file = cl_dir / ".credentials.json"
 assert cred_file.is_file(), "missing staged .credentials.json"
 assert not cred_file.is_symlink(), ".credentials.json must NOT be a symlink!"
-assert not os.access(cred_file, os.W_OK), ".credentials.json must be read-only (0444)!"
+assert not os.access(cred_file, os.W_OK), ".credentials.json must be read-only (0400)!"
+assert (cred_file.stat().st_mode & 0o777) == 0o400, f"expected 0400 creds, got {oct(cred_file.stat().st_mode & 0o777)}"
 data = json.loads(cred_file.read_text())
 assert data["claudeAiOauth"]["accessToken"] == "sk-ant-oat01-valid-token"
 assert "refreshToken" not in data["claudeAiOauth"], "refreshToken leaked into worker home!"
@@ -2475,6 +2483,13 @@ emit(2, "run.completed", {{"status":"completed","cost_usd":1.0}})
     let st = read_status_json(&repo);
     assert_eq!(st["incumbent_score"].as_f64(), Some(80.0));
     assert_eq!(st["heldout_eval_enabled"].as_bool(), Some(true));
+    assert_eq!(st["eval_telemetry"]["heldout_checks"].as_u64(), Some(2));
+    assert_eq!(st["eval_telemetry"]["heldout_passed"].as_u64(), Some(1));
+    assert_eq!(st["eval_telemetry"]["heldout_rejections"].as_u64(), Some(1));
+    assert_eq!(
+        st["eval_telemetry"]["last_heldout_score"].as_f64(),
+        Some(81.5)
+    );
 
     // Worker output saw opaque rejection and ZERO leakage of held-out stderr:
     let seen_by_worker = fs::read_to_string(&worker_eval_log).unwrap();
@@ -2712,6 +2727,369 @@ time.sleep(5)
     assert!(
         !alive,
         "SIGTERM-ignoring grandchild PID {pid_text} survived terminate_process_group"
+    );
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn referee_prompt_ignores_rejected_subfloor_and_failed_evals() {
+    let mut plan = Plan {
+        goal: "Minimize latency".to_owned(),
+        keep: vec!["solver.py".to_owned()],
+        eval_command: "python3 eval.py".to_owned(),
+        direction: Direction::Minimize,
+        unit: "ms".to_owned(),
+        baseline_score: 40.0,
+        targets: Vec::new(),
+        hint_first_leg: false,
+        rationale: "test".to_owned(),
+        leg_budget_usd: NanoUsd::parse_decimal("10").unwrap(),
+        total_budget_usd: None,
+        eval_timeout_secs: 60,
+        heldout_eval_command: Some("python3 heldout.py".to_owned()),
+        heldout_timeout_secs: Some(60),
+        min_abs_delta: 0.0,
+        min_rel_delta: 0.01,
+        max_keep_bytes: None,
+        exclude: Vec::new(),
+    };
+    let steps = vec![StepDigest {
+        call_id: "c1".to_owned(),
+        tool: "Bash".to_owned(),
+        note: String::new(),
+        command_summary: "nanoclimb-eval".to_owned(),
+        output_summary: String::new(),
+        is_code_write: false,
+        at_secs: 60.0,
+        duration_secs: Some(1.0),
+    }];
+    let evals = vec![
+        // Baseline echo (should NOT be [NEW BEST]):
+        LoggedEvalEvent {
+            score: 40.0,
+            improved: false,
+            elapsed_secs: Some(60.0),
+            heldout_passed: None,
+            failed: false,
+        },
+        // Held-out rejected better primary score (must NOT be [NEW BEST] or update best_so_far):
+        LoggedEvalEvent {
+            score: 30.0,
+            improved: false,
+            elapsed_secs: Some(120.0),
+            heldout_passed: Some(false),
+            failed: false,
+        },
+        // Sub-floor gain (0.5% < 1.0% min_rel_delta; must NOT be [NEW BEST]):
+        LoggedEvalEvent {
+            score: 39.8,
+            improved: false,
+            elapsed_secs: Some(180.0),
+            heldout_passed: None,
+            failed: false,
+        },
+        // Failed primary eval (must appear as FAILED and NOT update best_so_far):
+        LoggedEvalEvent {
+            score: 0.0,
+            improved: false,
+            elapsed_secs: Some(240.0),
+            heldout_passed: None,
+            failed: true,
+        },
+    ];
+    let prompt = build_two_gate_referee_prompt(&plan, 40.0, &evals, &steps, 300.0);
+    let verified_line = prompt
+        .lines()
+        .find(|line| line.starts_with("Verified evaluations so far"))
+        .expect("verified evaluations line");
+    assert!(
+        !verified_line.contains("[NEW BEST]"),
+        "rejected/sub-floor/failed evals must not be marked [NEW BEST]: {verified_line}"
+    );
+    assert!(prompt.contains("eval#2@2.0m:30 [REJECTED]"));
+    assert!(prompt.contains("eval#4@4.0m:FAILED"));
+    assert!(prompt.contains("4 (2 valid, 1 failed, 1 rejected)"));
+    assert!(prompt.contains("Best verified score so far: 40 ms (no verified improvement"));
+
+    // Now add a real significant heldout-passing win (35.0 vs 40.0):
+    plan.min_rel_delta = 0.01;
+    let mut with_win = evals;
+    with_win.push(LoggedEvalEvent {
+        score: 35.0,
+        improved: true,
+        elapsed_secs: Some(360.0),
+        heldout_passed: Some(true),
+        failed: false,
+    });
+    let prompt2 = build_two_gate_referee_prompt(&plan, 40.0, &with_win, &steps, 400.0);
+    assert!(prompt2.contains("eval#5@6.0m:35 [NEW BEST]"));
+    assert!(prompt2.contains("Best verified score so far: 35 ms (improved over inherited seed"));
+}
+
+#[test]
+fn baseline_probe_skips_heldout_failed_evals_logged_and_cli_heldout_exits_nonzero() {
+    let root = make_temp_dir("heldout-cli-and-failed-log");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100.0\nGOOD = True\n").unwrap();
+
+    let eval_script = root.join("eval.py");
+    fs::write(
+        &eval_script,
+        r#"import pathlib, sys
+ns = {}
+exec(pathlib.Path("solver.py").read_text(), ns)
+if ns.get("BROKEN"):
+    sys.stderr.write("compile/test failure\n")
+    sys.exit(1)
+print(f"NANOCLIMB_SCORE={ns['SCORE']}")
+"#,
+    )
+    .unwrap();
+
+    let heldout_hits = root.join("heldout_hits.log");
+    let heldout_script = root.join("heldout.py");
+    fs::write(
+        &heldout_script,
+        format!(
+            r#"import pathlib, sys
+with open({:?}, "a") as fh:
+    fh.write("hit\n")
+ns = {{}}
+exec(pathlib.Path("solver.py").read_text(), ns)
+if not ns.get("GOOD", False):
+    sys.exit(1)
+print(f"NANOCLIMB_SCORE={{ns['SCORE'] + 1.0}}")
+"#,
+            heldout_hits.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let mock_nc = root.join("mock_nc_baseline_and_fail.py");
+    fs::write(
+        &mock_nc,
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+if "--ephemeral" in args:
+    assert "--direct-tools" not in args and "--code-mode" not in args, f"tool flags leaked to stateless call: {args}"
+    print(json.dumps({"protocol_version":1,"request_id":"r","seq":1,"type":"assistant.message","payload":{"model_call_index":1,"text":"{\"plateau_score\":10,\"decision\":\"CONTINUE\",\"reason\":\"ok\"}"}}))
+    print(json.dumps({"protocol_version":1,"request_id":"r","seq":2,"type":"run.completed","payload":{"status":"completed","cost_usd":0.01}}))
+    sys.exit(0)
+work_dir = args[args.index("-C") + 1]
+os.chdir(work_dir)
+_ = sys.stdin.read()
+# 1. Baseline sanity probe (must NOT invoke held-out!):
+r0 = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+assert r0.returncode == 0
+# 2. Broken candidate (primary eval fails; must be logged as eval_failed!):
+open("solver.py", "w").write("SCORE = 50.0\nBROKEN = True\n")
+r1 = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+assert r1.returncode != 0
+# 3. Valid improvement passing held-out:
+open("solver.py", "w").write("SCORE = 80.0\nGOOD = True\n")
+r2 = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+assert r2.returncode == 0
+print(json.dumps({"protocol_version":1,"request_id":"r1","seq":1,"type":"input.accepted","payload":{"session_id":"s1"}}))
+print(json.dumps({"protocol_version":1,"request_id":"r1","seq":2,"type":"run.completed","payload":{"status":"completed","cost_usd":0.10}}))
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let eval_cmd = format!("python3 {}", eval_script.display());
+    let heldout_cmd = format!("python3 {}", heldout_script.display());
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let out = Command::new(bin)
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            &eval_cmd,
+            "--heldout-eval",
+            &heldout_cmd,
+            "--min",
+            "--leg-usd",
+            "1",
+            "--legs",
+            "1",
+            "--no-apply",
+            "--no-referee",
+            "--yes",
+            "Verify baseline heldout skip and failed eval logging",
+        ])
+        .output()
+        .expect("run heldout skip test");
+    assert!(
+        out.status.success(),
+        "run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Held-out must have been hit ONLY at init baseline verification (1) + candidate 80.0
+    // (1 in WorkerEvalServer + 1 in harvest = 3 total; NOT for the in-leg unmodified baseline probe!):
+    let hits = fs::read_to_string(&heldout_hits).unwrap();
+    assert_eq!(
+        hits.lines().count(),
+        3,
+        "in-leg baseline probe should not invoke heldout; got hits:\n{hits}"
+    );
+
+    let st = read_status_json(&repo);
+    assert_eq!(st["eval_telemetry"]["evals_attempted"].as_u64(), Some(3));
+    assert_eq!(st["eval_telemetry"]["evals_passed"].as_u64(), Some(2));
+    assert_eq!(st["eval_telemetry"]["evals_failed"].as_u64(), Some(1));
+    assert_eq!(st["eval_telemetry"]["heldout_checks"].as_u64(), Some(1));
+    assert_eq!(st["eval_telemetry"]["heldout_passed"].as_u64(), Some(1));
+    assert_eq!(
+        st["eval_telemetry"]["last_heldout_score"].as_f64(),
+        Some(81.0)
+    );
+
+    // Now write a heldout-failing workspace file and assert `nanoclimb eval --heldout` prints
+    // `heldout_passed: false` JSON AND returns Err (non-zero CLI exit)!
+    fs::write(repo.join("solver.py"), "SCORE = 60.0\nGOOD = False\n").unwrap();
+    let mut eval_out = Vec::new();
+    let mut eval_err = Vec::new();
+    let res = dispatch(
+        ["eval", "--cd", repo.to_str().unwrap(), "--heldout"]
+            .into_iter()
+            .map(str::to_owned),
+        &mut eval_out,
+        &mut eval_err,
+    );
+    assert!(
+        res.is_err(),
+        "eval --heldout must exit non-zero when held-out fails"
+    );
+    let eval_json: Value = serde_json::from_slice(&eval_out).unwrap();
+    assert_eq!(eval_json["score"].as_f64(), Some(60.0));
+    assert_eq!(eval_json["heldout_passed"].as_bool(), Some(false));
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn oauth_preflight_rejects_expired_claude_token_and_skips_non_claude_or_api_key() {
+    let root = make_temp_dir("oauth-preflight");
+    let fake_claude = root.join("claude_expired");
+    fs::create_dir_all(&fake_claude).unwrap();
+    fs::write(
+        fake_claude.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-old","refreshToken":"sk-ant-ort01-secret","expiresAt":1000000000000}}"#,
+    )
+    .unwrap();
+
+    let repo = stage_sample_repo(&root);
+    let mock_nc = root.join("noop_nc.py");
+    fs::write(
+        &mock_nc,
+        r#"#!/usr/bin/env python3
+import json, sys
+_ = sys.stdin.read()
+print(json.dumps({"protocol_version":1,"request_id":"r1","seq":1,"type":"input.accepted","payload":{"session_id":"s1"}}))
+print(json.dumps({"protocol_version":1,"request_id":"r1","seq":2,"type":"run.completed","payload":{"status":"completed","cost_usd":0.05}}))
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    // 1. Claude model with expired OAuth and no API key must fail fast:
+    let out_expired = Command::new(bin)
+        .env("CLAUDE_CONFIG_DIR", &fake_claude)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--model",
+            "claude-opus-5-5",
+            "--legs",
+            "1",
+            "--no-referee",
+            "--yes",
+            "Test expired oauth",
+        ])
+        .output()
+        .expect("run expired oauth test");
+    assert!(
+        !out_expired.status.success(),
+        "expected expired Claude OAuth to fail fast"
+    );
+    let stderr_expired = String::from_utf8_lossy(&out_expired.stderr);
+    assert!(
+        stderr_expired.contains("authentication failed:") && stderr_expired.contains("expired"),
+        "expected clear auth failure message, got: {stderr_expired}"
+    );
+
+    // 2. Non-Claude model (gpt-6.3-astra) ignores unrelated stale Claude OAuth:
+    let out_gpt = Command::new(bin)
+        .env("CLAUDE_CONFIG_DIR", &fake_claude)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args([
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--model",
+            "gpt-6.3-astra",
+            "--legs",
+            "1",
+            "--no-referee",
+        ])
+        .output()
+        .expect("run gpt model with stale claude oauth");
+    assert!(
+        out_gpt.status.success(),
+        "non-Claude model should not be blocked by stale Claude OAuth:\n{}",
+        String::from_utf8_lossy(&out_gpt.stderr)
+    );
+
+    // 3. Claude model with ANTHROPIC_API_KEY set skips OAuth expiry check:
+    let out_apikey = Command::new(bin)
+        .env("CLAUDE_CONFIG_DIR", &fake_claude)
+        .env("ANTHROPIC_API_KEY", "sk-ant-api-test-key")
+        .args([
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--model",
+            "claude-opus-5-5",
+            "--legs",
+            "1",
+            "--no-referee",
+        ])
+        .output()
+        .expect("run claude model with API key");
+    assert!(
+        out_apikey.status.success(),
+        "ANTHROPIC_API_KEY should bypass Claude OAuth expiry check:\n{}",
+        String::from_utf8_lossy(&out_apikey.stderr)
     );
 
     drop(remove_tree_force(&root));

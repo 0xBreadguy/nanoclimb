@@ -19,7 +19,7 @@ use crate::{
     error::{Error, Result},
     eval::{
         EvalSemaphore, HostEvalPolicy, PoolEvalLogger, SavedScore, WorkerEvalServer,
-        WorkerEvalSpec, acquire_leg_checkpoint_lock, evaluate_clean_with_gate,
+        WorkerEvalSpec, acquire_leg_checkpoint_lock, evaluate_clean_with_gate, read_eval_events,
         verify_heldout_clean,
     },
     plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
@@ -29,8 +29,8 @@ use crate::{
     },
     setup::load_plan,
     workspace::{
-        IsolatedAgentHome, copy_clean_tree, hash_keep_files, overlay_keep_files, remove_tree_force,
-        stage_isolated_agent_home, write_json_atomic,
+        IsolatedAgentHome, check_claude_oauth_preflight, copy_clean_tree, hash_keep_files,
+        overlay_keep_files, remove_tree_force, stage_isolated_agent_home, write_json_atomic,
     },
 };
 
@@ -208,6 +208,21 @@ pub(crate) fn run_research_loop(
     err_out: &mut dyn Write,
 ) -> Result<()> {
     assert!(opts.workers >= 1);
+
+    let preflight_models: Vec<Option<&str>> = if opts.models.is_empty() {
+        vec![None]
+    } else {
+        opts.models.iter().map(|m| Some(m.as_str())).collect()
+    };
+    let mut warned_auth = false;
+    for model in preflight_models {
+        if let Some(warning) = check_claude_oauth_preflight(model, opts.leg_timeout_secs)?
+            && !warned_auth
+        {
+            drop(writeln!(err_out, "nanoclimb: warning: {warning}"));
+            warned_auth = true;
+        }
+    }
 
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
     let eval_semaphore = EvalSemaphore::new(opts.eval_concurrency);
@@ -937,6 +952,7 @@ struct ExecutedLeg {
     stop_reason: String,
     referee_checks: Vec<RefereeCheckRecord>,
     verified_best: Option<(f64, PathBuf, u64)>,
+    observed_best_score: Option<f64>,
 }
 
 fn execute_assigned_leg(
@@ -992,6 +1008,7 @@ fn execute_assigned_leg(
                 stop_reason: "budget_reached".to_owned(),
                 referee_checks: Vec::new(),
                 verified_best: None,
+                observed_best_score: None,
             });
         }
     }
@@ -1006,6 +1023,7 @@ fn execute_assigned_leg(
             stop_reason: "budget_reached".to_owned(),
             referee_checks: Vec::new(),
             verified_best: None,
+            observed_best_score: None,
         });
     }
     let island_id = u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX);
@@ -1040,6 +1058,14 @@ fn execute_assigned_leg(
         log_lock,
     );
     drop(staged.eval_server.take());
+    let observed_best_score = read_eval_events(&staged.eval_checkpoint_dir)
+        .into_iter()
+        .filter(|ev| !ev.failed && ev.heldout_passed != Some(false))
+        .map(|ev| ev.score)
+        .fold(None, |acc: Option<f64>, sc| match acc {
+            Some(prev) if !plan.direction.is_better(sc, prev) => Some(prev),
+            _ => Some(sc),
+        });
     let verified_best = harvest_leg_candidates(
         opts.state_dir,
         plan,
@@ -1071,6 +1097,7 @@ fn execute_assigned_leg(
         stop_reason,
         referee_checks,
         verified_best,
+        observed_best_score,
     })
 }
 
@@ -1185,7 +1212,11 @@ fn complete_assigned_leg(
     let mut improved_island = false;
     let mut improved_global = false;
     let mut newly_improved_global = false;
-    let leg_best_score = executed.verified_best.as_ref().map(|(s, _, _)| *s);
+    let leg_best_score = executed
+        .verified_best
+        .as_ref()
+        .map(|(s, _, _)| *s)
+        .or(executed.observed_best_score);
 
     if let Some((score, ref winner_dir, winner_hash)) = executed.verified_best {
         let beat_starting_seed = plan.is_significant_improvement(score, assignment.starting_score);
@@ -1376,6 +1407,9 @@ fn stage_clean_leg<'a>(
     fs::create_dir_all(&host_leg_dir)
         .map_err(|err| Error::io("create host-only leg dir", &host_leg_dir, err))?;
 
+    if let Some(warning) = check_claude_oauth_preflight(model, plan.eval_timeout_secs.max(1_800))? {
+        drop(writeln!(std::io::stderr(), "nanoclimb: warning: {warning}"));
+    }
     let work_dir = leg_root.join("work");
     let home_root = leg_root.join("agent_home");
     copy_clean_tree(&base_dir, &work_dir, None)?;
@@ -1389,6 +1423,7 @@ fn stage_clean_leg<'a>(
         unit: plan.unit.clone(),
         timeout_secs: plan.eval_timeout_secs,
         started_unix_ms: 0,
+        starting_score: Some(assignment.starting_score),
     };
     let policy = HostEvalPolicy {
         heldout_eval_command: plan.heldout_eval_command.clone(),
@@ -1536,6 +1571,9 @@ fn execute_single_leg_turn(
             && outcome.telemetry.model_calls() == 0
             && outcome.telemetry.tool_calls() == 0
         {
+            if looks_like_auth_error(outcome.telemetry.run_error(), &outcome.stderr_tail) {
+                return Err(Error::Auth(outcome.stderr_tail.trim().to_owned()));
+            }
             return Err(Error::AgentFailed {
                 phase: "worker",
                 detail: format!(
@@ -1591,6 +1629,16 @@ fn execute_single_leg_turn(
             || outcome.telemetry.run_error().is_some()
             || outcome.exit_code.is_some_and(|code| code != 0)
         {
+            if looks_like_auth_error(outcome.telemetry.run_error(), &outcome.stderr_tail) {
+                let detail = outcome
+                    .telemetry
+                    .run_error()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&outcome.stderr_tail)
+                    .trim()
+                    .to_owned();
+                return Err(Error::Auth(detail));
+            }
             break "turn_error_reset";
         }
 
@@ -1727,7 +1775,7 @@ fn harvest_leg_candidates(
         };
         let take = best
             .as_ref()
-            .is_none_or(|(prev, _, _)| plan.direction.is_better(eval.score, *prev));
+            .is_none_or(|(prev, _, _)| plan.is_significant_improvement(eval.score, *prev));
         if take {
             if let Some(ref heldout_cmd) = plan.heldout_eval_command {
                 let ho = verify_heldout_clean(
@@ -1760,6 +1808,16 @@ fn harvest_leg_candidates(
     }
     drop(remove_tree_force(&verify_scratch));
     best
+}
+
+fn looks_like_auth_error(run_error: Option<&str>, stderr_tail: &str) -> bool {
+    let combined =
+        format!("{}\n{}", run_error.unwrap_or_default(), stderr_tail).to_ascii_lowercase();
+    combined.contains("oauth token has expired")
+        || combined.contains("token expired")
+        || combined.contains("authentication_error")
+        || combined.contains("invalid_grant")
+        || (combined.contains("401") && combined.contains("unauthorized"))
 }
 
 fn promote_new_incumbent(opts: &RunOptions<'_>, plan: &Plan, winner_dir: &Path) -> Result<()> {

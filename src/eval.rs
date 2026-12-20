@@ -159,6 +159,16 @@ pub(crate) struct WorkerEvalSpec {
     pub(crate) timeout_secs: u64,
     #[serde(default)]
     pub(crate) started_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) starting_score: Option<f64>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &bool"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -174,6 +184,8 @@ pub struct LoggedEvalEvent {
     pub elapsed_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heldout_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub failed: bool,
 }
 
 #[derive(Clone)]
@@ -201,6 +213,10 @@ pub struct PoolEvalEvent {
     pub pool_live_usd: NanoUsd,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heldout_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eval_failed: bool,
 }
 
 #[expect(
@@ -755,6 +771,7 @@ fn execute_worker_eval_against_dirs(
     };
     let candidate_source = staged_override.as_deref().unwrap_or(work_dir);
 
+    let eval_started = Instant::now();
     let eval_res = evaluate_clean_with_gate(
         base_dir,
         candidate_source,
@@ -771,6 +788,23 @@ fn execute_worker_eval_against_dirs(
         Err(err) => {
             if let Some(ref stage) = staged_override {
                 drop(remove_tree_force(stage));
+            }
+            if !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                let fail_duration_ms =
+                    u64::try_from(eval_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                append_eval_event(checkpoint_root, spec, 0.0, false, None, true);
+                if let Some(pl) = pool_logger {
+                    append_pool_eval_event(
+                        pl,
+                        spec,
+                        0.0,
+                        false,
+                        fail_duration_ms,
+                        None,
+                        None,
+                        true,
+                    );
+                }
             }
             return Err(err);
         }
@@ -790,30 +824,30 @@ fn execute_worker_eval_against_dirs(
     // checkpoint lock so we never hold the file lock across a slow held-out check and never lose
     // the candidate if the worker edits `work_dir` concurrently.
     let beats_preview = leg_score_beats_existing(checkpoint_root, spec, policy, outcome.score);
-    let heldout_result = if beats_preview && let Some(ref heldout_cmd) = policy.heldout_eval_command
-    {
-        let heldout_timeout = if policy.heldout_timeout_secs > 0 {
-            policy.heldout_timeout_secs
+    let (heldout_result, heldout_score) =
+        if beats_preview && let Some(ref heldout_cmd) = policy.heldout_eval_command {
+            let heldout_timeout = if policy.heldout_timeout_secs > 0 {
+                policy.heldout_timeout_secs
+            } else {
+                spec.timeout_secs
+            };
+            let res = verify_heldout_clean(
+                base_dir,
+                candidate_source,
+                &spec.keep,
+                heldout_cmd,
+                &scratch_dir,
+                heldout_timeout,
+                policy.eval_semaphore.as_ref(),
+                cancel,
+            );
+            match res {
+                Ok(ho) => (Some(ho.passed), ho.score),
+                Err(_) => (Some(false), None),
+            }
         } else {
-            spec.timeout_secs
+            (None, None)
         };
-        let res = verify_heldout_clean(
-            base_dir,
-            candidate_source,
-            &spec.keep,
-            heldout_cmd,
-            &scratch_dir,
-            heldout_timeout,
-            policy.eval_semaphore.as_ref(),
-            cancel,
-        );
-        match res {
-            Ok(ho) => Some(ho.passed),
-            Err(_) => Some(false),
-        }
-    } else {
-        None
-    };
 
     let improved = {
         let _lock = acquire_leg_checkpoint_lock(checkpoint_root);
@@ -829,7 +863,14 @@ fn execute_worker_eval_against_dirs(
             )
         };
         if let Ok(imp) = res {
-            append_eval_event(checkpoint_root, spec, outcome.score, imp, heldout_result);
+            append_eval_event(
+                checkpoint_root,
+                spec,
+                outcome.score,
+                imp,
+                heldout_result,
+                false,
+            );
             if let Some(pl) = pool_logger {
                 append_pool_eval_event(
                     pl,
@@ -838,6 +879,8 @@ fn execute_worker_eval_against_dirs(
                     imp,
                     outcome.duration_ms,
                     heldout_result,
+                    heldout_score,
+                    false,
                 );
             }
         }
@@ -1312,12 +1355,22 @@ pub(crate) fn read_eval_events(leg_root: &Path) -> Vec<LoggedEvalEvent> {
         .collect()
 }
 
+pub(crate) fn read_pool_eval_events(state_dir: &Path) -> Vec<PoolEvalEvent> {
+    let Ok(text) = fs::read_to_string(state_dir.join("eval_events.jsonl")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<PoolEvalEvent>(line.trim()).ok())
+        .collect()
+}
+
 fn append_eval_event(
     leg_root: &Path,
     spec: &WorkerEvalSpec,
     score: f64,
     improved: bool,
     heldout_passed: Option<bool>,
+    failed: bool,
 ) {
     let elapsed_secs = (spec.started_unix_ms > 0).then(|| {
         let elapsed_ms = current_unix_ms().saturating_sub(spec.started_unix_ms);
@@ -1334,6 +1387,7 @@ fn append_eval_event(
         improved,
         elapsed_secs,
         heldout_passed,
+        failed,
     }) && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
     {
         bytes.push(b'\n');
@@ -1341,6 +1395,10 @@ fn append_eval_event(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pool telemetry writer taking explicit eval outcome fields"
+)]
 fn append_pool_eval_event(
     pl: &PoolEvalLogger,
     spec: &WorkerEvalSpec,
@@ -1348,6 +1406,8 @@ fn append_pool_eval_event(
     improved_leg: bool,
     eval_duration_ms: u64,
     heldout_passed: Option<bool>,
+    heldout_score: Option<f64>,
+    eval_failed: bool,
 ) {
     let now_ms = current_unix_ms();
     let leg_elapsed_secs = (spec.started_unix_ms > 0).then(|| {
@@ -1378,6 +1438,8 @@ fn append_pool_eval_event(
         slot_inflight_usd: NanoUsd::from_nano(slot_nano),
         pool_live_usd: NanoUsd::from_nano(total_nano),
         heldout_passed,
+        heldout_score,
+        eval_failed,
     };
     let _guard = pl
         .write_lock
@@ -1407,7 +1469,14 @@ fn leg_score_beats_existing(
                 policy.min_rel_delta,
             )
         }),
-        Err(_) => true,
+        Err(_) => spec.starting_score.is_none_or(|start| {
+            spec.direction.is_better_with_floor(
+                score,
+                start,
+                policy.min_abs_delta,
+                policy.min_rel_delta,
+            )
+        }),
     }
 }
 
