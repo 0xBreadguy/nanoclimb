@@ -10,12 +10,12 @@ use crate::{
     agent::{AgentTurnRequest, run_agent_turn},
     cost::NanoUsd,
     error::{Error, Result},
-    eval::{evaluate_clean, set_executable},
+    eval::{evaluate_clean_with_gate, set_executable, verify_heldout_clean},
     plan::{Direction, Plan},
     referee::extract_json_object,
     workspace::{
-        copy_clean_tree, overlay_keep_files, remove_tree_force, stage_isolated_agent_home,
-        validate_keep_path, write_json_atomic,
+        copy_clean_tree, copy_clean_tree_with_excludes, overlay_keep_files, remove_tree_force,
+        stage_isolated_agent_home, validate_keep_path, write_json_atomic,
     },
 };
 
@@ -31,6 +31,12 @@ pub(crate) struct SetupOptions<'a> {
     pub(crate) goal: Option<&'a str>,
     pub(crate) keep_override: &'a [String],
     pub(crate) eval_override: Option<&'a str>,
+    pub(crate) heldout_eval_override: Option<&'a str>,
+    pub(crate) heldout_timeout_secs: Option<u64>,
+    pub(crate) min_abs_delta: f64,
+    pub(crate) min_rel_delta: f64,
+    pub(crate) max_keep_bytes: Option<u64>,
+    pub(crate) exclude: &'a [String],
     pub(crate) direction_override: Option<Direction>,
     pub(crate) unit_override: Option<&'a str>,
     pub(crate) hint_first_leg_override: Option<bool>,
@@ -69,7 +75,13 @@ pub(crate) fn initialize_research_plan(
     let base_dir = opts.state_dir.join("base");
     let scratch_dir = opts.state_dir.join("scratch");
     remove_tree_force(&base_dir)?;
-    copy_clean_tree(opts.workspace, &base_dir, Some(opts.state_dir))?;
+    copy_clean_tree_with_excludes(
+        opts.workspace,
+        &base_dir,
+        Some(opts.state_dir),
+        opts.exclude,
+        true,
+    )?;
 
     // Fast deterministic path: when keep, eval, and direction are all explicitly fixed, skip
     // spawning a Setup Agent altogether so zero agent-written benchmark code is ever introduced.
@@ -153,14 +165,41 @@ fn initialize_deterministic_plan(
         opts.keep_override
     )
     .map_err(|err| Error::io("write deterministic setup status", Path::new("stderr"), err))?;
-    let baseline = evaluate_clean(
+    let baseline = evaluate_clean_with_gate(
         base_dir,
         base_dir,
         opts.keep_override,
         eval_command,
         &scratch_dir.join("verify"),
         opts.eval_timeout_secs,
+        opts.max_keep_bytes,
+        None,
+        None,
     )?;
+    let heldout_eval_command = opts
+        .heldout_eval_override
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+        .map(str::to_owned);
+    if let Some(ref heldout_cmd) = heldout_eval_command {
+        let heldout_timeout = opts.heldout_timeout_secs.unwrap_or(opts.eval_timeout_secs);
+        let ho = verify_heldout_clean(
+            base_dir,
+            base_dir,
+            opts.keep_override,
+            heldout_cmd,
+            &scratch_dir.join("verify-heldout"),
+            heldout_timeout,
+            None,
+            None,
+        )?;
+        if !ho.passed {
+            return Err(Error::EvalFailed {
+                code: None,
+                detail: "baseline submission failed --heldout-eval verification".to_owned(),
+            });
+        }
+    }
     let goal = opts
         .goal
         .filter(|text| !text.trim().is_empty())
@@ -172,9 +211,15 @@ fn initialize_deterministic_plan(
         goal,
         keep: opts.keep_override.to_vec(),
         eval_command: eval_command.to_owned(),
+        heldout_eval_command,
+        heldout_timeout_secs: opts.heldout_timeout_secs,
         direction,
         unit: opts.unit_override.unwrap_or("").trim().to_owned(),
         baseline_score: baseline.score,
+        min_abs_delta: opts.min_abs_delta,
+        min_rel_delta: opts.min_rel_delta,
+        max_keep_bytes: opts.max_keep_bytes,
+        exclude: opts.exclude.to_vec(),
         hint_first_leg: opts.hint_first_leg_override.unwrap_or(false),
         targets: Vec::new(),
         rationale:
@@ -226,14 +271,41 @@ fn finalize_setup_artifacts(
         .or(raw.direction)
         .ok_or_else(|| Error::PlanInvalid("setup agent omitted `direction`".to_owned()))?;
     let eval_command = install_judge_command(opts, setup_work)?;
-    let baseline = evaluate_clean(
+    let baseline = evaluate_clean_with_gate(
         base_dir,
         base_dir,
         &keep,
         &eval_command,
         &scratch_dir.join("verify"),
         opts.eval_timeout_secs,
+        opts.max_keep_bytes,
+        None,
+        None,
     )?;
+    let heldout_eval_command = opts
+        .heldout_eval_override
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+        .map(str::to_owned);
+    if let Some(ref heldout_cmd) = heldout_eval_command {
+        let heldout_timeout = opts.heldout_timeout_secs.unwrap_or(opts.eval_timeout_secs);
+        let ho = verify_heldout_clean(
+            base_dir,
+            base_dir,
+            &keep,
+            heldout_cmd,
+            &scratch_dir.join("verify-heldout"),
+            heldout_timeout,
+            None,
+            None,
+        )?;
+        if !ho.passed {
+            return Err(Error::EvalFailed {
+                code: None,
+                detail: "baseline submission failed --heldout-eval verification".to_owned(),
+            });
+        }
+    }
     let goal = opts
         .goal
         .filter(|text| !text.trim().is_empty())
@@ -249,9 +321,15 @@ fn finalize_setup_artifacts(
         },
         keep,
         eval_command,
+        heldout_eval_command,
+        heldout_timeout_secs: opts.heldout_timeout_secs,
         direction,
         unit,
         baseline_score: baseline.score,
+        min_abs_delta: opts.min_abs_delta,
+        min_rel_delta: opts.min_rel_delta,
+        max_keep_bytes: opts.max_keep_bytes,
+        exclude: opts.exclude.to_vec(),
         hint_first_leg: opts.hint_first_leg_override.unwrap_or(raw.hint_first_leg),
         targets: Vec::new(),
         rationale: raw.rationale.trim().to_owned(),

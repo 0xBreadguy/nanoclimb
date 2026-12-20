@@ -18,8 +18,9 @@ use crate::{
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
-        PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock,
-        evaluate_clean,
+        EvalSemaphore, HostEvalPolicy, PoolEvalLogger, SavedScore, WorkerEvalServer,
+        WorkerEvalSpec, acquire_leg_checkpoint_lock, evaluate_clean_with_gate,
+        verify_heldout_clean,
     },
     plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
@@ -129,6 +130,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) referee_thinking: Option<&'a str>,
     pub(crate) extra_nc_args: &'a [String],
     pub(crate) workers: u32,
+    pub(crate) eval_concurrency: usize,
     pub(crate) swarm_mode: SwarmMode,
     pub(crate) seed_dirs: &'a [PathBuf],
     pub(crate) max_legs: Option<u32>,
@@ -208,7 +210,15 @@ pub(crate) fn run_research_loop(
     assert!(opts.workers >= 1);
 
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
-    ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
+    let eval_semaphore = EvalSemaphore::new(opts.eval_concurrency);
+    ensure_islands_initialized(
+        opts,
+        plan,
+        state,
+        worker_count,
+        eval_semaphore.as_ref(),
+        err_out,
+    )?;
 
     let global_best_hash = hash_keep_files(&opts.state_dir.join("best"), &plan.keep).unwrap_or(0);
     let already_done = u32::try_from(state.completed_legs.len()).unwrap_or(0);
@@ -255,6 +265,7 @@ pub(crate) fn run_research_loop(
             let pool_ref = Arc::clone(&pool);
             let budget_ref = live_budget.clone();
             let log_ref = Arc::clone(&log_lock);
+            let eval_sem_ref = eval_semaphore.clone();
             handles.push(scope.spawn(move || {
                 run_worker_slot(
                     slot_idx,
@@ -262,6 +273,7 @@ pub(crate) fn run_research_loop(
                     plan,
                     &pool_ref,
                     budget_ref.as_ref(),
+                    eval_sem_ref.as_ref(),
                     &log_ref,
                 )
             }));
@@ -304,6 +316,7 @@ fn ensure_islands_initialized(
     plan: &Plan,
     state: &mut RunState,
     worker_count: usize,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
     err_out: &mut dyn Write,
 ) -> Result<()> {
     let base_dir = opts.state_dir.join("base");
@@ -313,14 +326,38 @@ fn ensure_islands_initialized(
 
     let mut verified_seeds: Vec<(PathBuf, f64, u64)> = Vec::new();
     for (idx, seed_dir) in opts.seed_dirs.iter().enumerate() {
-        let eval = evaluate_clean(
+        let eval = evaluate_clean_with_gate(
             &base_dir,
             seed_dir,
             &plan.keep,
             &plan.eval_command,
             &opts.state_dir.join("scratch").join("seed-verify"),
             plan.eval_timeout_secs,
+            plan.max_keep_bytes,
+            eval_semaphore,
+            None,
         )?;
+        if let Some(ref heldout_cmd) = plan.heldout_eval_command {
+            let ho = verify_heldout_clean(
+                &base_dir,
+                seed_dir,
+                &plan.keep,
+                heldout_cmd,
+                &opts.state_dir.join("scratch").join("seed-heldout"),
+                plan.effective_heldout_timeout_secs(),
+                eval_semaphore,
+                None,
+            )?;
+            if !ho.passed {
+                return Err(Error::EvalFailed {
+                    code: None,
+                    detail: format!(
+                        "external seed #{idx} ({}) failed --heldout-eval verification",
+                        seed_dir.display()
+                    ),
+                });
+            }
+        }
         let h = hash_keep_files(seed_dir, &plan.keep).unwrap_or(0);
         writeln!(
             err_out,
@@ -330,7 +367,7 @@ fn ensure_islands_initialized(
             unit_pad(&plan.unit)
         )
         .map_err(|err| Error::io("write seed verify notice", Path::new("stderr"), err))?;
-        if plan.direction.is_better(eval.score, state.incumbent_score) {
+        if plan.is_significant_improvement(eval.score, state.incumbent_score) {
             overlay_keep_files(seed_dir, &global_best_dir, &plan.keep)?;
             if opts.apply_to_workspace {
                 overlay_keep_files(seed_dir, opts.workspace, &plan.keep)?;
@@ -409,6 +446,7 @@ fn run_worker_slot(
     plan: &Plan,
     pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     live_budget: Option<&Arc<LivePoolBudget>>,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
     log_lock: &Arc<Mutex<()>>,
 ) -> Result<()> {
     let mut consecutive_failures = 0_u32;
@@ -419,12 +457,20 @@ fn run_worker_slot(
             plan,
             pool,
             live_budget.map(Arc::as_ref),
+            eval_semaphore,
             log_lock,
         )?
         else {
             return Ok(());
         };
-        let leg_res = execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock);
+        let leg_res = execute_assigned_leg(
+            opts,
+            plan,
+            &assignment,
+            live_budget,
+            eval_semaphore,
+            log_lock,
+        );
         match complete_assigned_leg(
             opts,
             plan,
@@ -473,6 +519,7 @@ fn acquire_next_leg(
     plan: &Plan,
     pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     live_budget: Option<&LivePoolBudget>,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
     log_lock: &Arc<Mutex<()>>,
 ) -> Result<Option<LegAssignment>> {
     let (lock, cvar) = &**pool;
@@ -591,7 +638,13 @@ fn acquire_next_leg(
                 guard.verifying_inflight = guard.verifying_inflight.saturating_add(1);
                 drop(guard);
                 let verify_res = verify_and_promote_inflight_candidates(
-                    slot_idx, opts, plan, pool, log_lock, candidates,
+                    slot_idx,
+                    opts,
+                    plan,
+                    pool,
+                    eval_semaphore,
+                    log_lock,
+                    candidates,
                 );
                 guard = lock
                     .lock()
@@ -634,10 +687,7 @@ fn collect_unchecked_inflight_breakthroughs(
         let Some(claimed_score) = read_leg_checkpoint_score(&cp_root) else {
             continue;
         };
-        if !plan
-            .direction
-            .is_better(claimed_score, pool.state.incumbent_score)
-        {
+        if !plan.is_significant_improvement(claimed_score, pool.state.incumbent_score) {
             continue;
         }
         let claim_key = (inflight_leg, claimed_score.to_bits());
@@ -673,6 +723,7 @@ fn verify_and_promote_inflight_candidates(
     opts: &RunOptions<'_>,
     plan: &Plan,
     pool: &Arc<(Mutex<SharedPool>, Condvar)>,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
     log_lock: &Arc<Mutex<()>>,
     candidates: Vec<InflightCandidate>,
 ) -> Result<()> {
@@ -683,13 +734,16 @@ fn verify_and_promote_inflight_candidates(
             "live-promote-verify-{:04}-slot{requester_slot}",
             cand.inflight_leg
         ));
-        let eval_res = evaluate_clean(
+        let eval_res = evaluate_clean_with_gate(
             &base_dir,
             &cand.stage_dir,
             &plan.keep,
             &plan.eval_command,
             &verify_scratch,
             plan.eval_timeout_secs,
+            plan.max_keep_bytes,
+            eval_semaphore,
+            None,
         );
         drop(remove_tree_force(&verify_scratch));
         let Ok(verified) = eval_res else {
@@ -697,15 +751,44 @@ fn verify_and_promote_inflight_candidates(
             continue;
         };
 
+        let beats_now = {
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            plan.is_significant_improvement(verified.score, guard.state.incumbent_score)
+        };
+        if !beats_now {
+            drop(remove_tree_force(&cand.stage_dir));
+            continue;
+        }
+        if let Some(ref heldout_cmd) = plan.heldout_eval_command {
+            let heldout_scratch = opts.state_dir.join("scratch").join(format!(
+                "live-promote-heldout-{:04}-slot{requester_slot}",
+                cand.inflight_leg
+            ));
+            let ho_res = verify_heldout_clean(
+                &base_dir,
+                &cand.stage_dir,
+                &plan.keep,
+                heldout_cmd,
+                &heldout_scratch,
+                plan.effective_heldout_timeout_secs(),
+                eval_semaphore,
+                None,
+            );
+            drop(remove_tree_force(&heldout_scratch));
+            if !ho_res.is_ok_and(|ho| ho.passed) {
+                drop(remove_tree_force(&cand.stage_dir));
+                continue;
+            }
+        }
+
         let mut promoted_score = None;
         {
             let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if plan
-                .direction
-                .is_better(verified.score, guard.state.incumbent_score)
-            {
+            if plan.is_significant_improvement(verified.score, guard.state.incumbent_score) {
                 let winner_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
                 if let Err(err) = promote_new_incumbent(opts, plan, &cand.stage_dir) {
                     drop(remove_tree_force(&cand.stage_dir));
@@ -861,6 +944,7 @@ fn execute_assigned_leg(
     plan: &Plan,
     assignment: &LegAssignment,
     live_budget: Option<&Arc<LivePoolBudget>>,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
     log_lock: &Arc<Mutex<()>>,
 ) -> Result<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
@@ -941,6 +1025,7 @@ fn execute_assigned_leg(
         (hint_tier, target_hint),
         worker_cap,
         pool_logger,
+        eval_semaphore.cloned(),
     )?;
 
     log_leg_start(opts, plan, assignment, &staged, log_lock);
@@ -962,6 +1047,7 @@ fn execute_assigned_leg(
         &staged.leg_root,
         seed_hash,
         assignment.leg_number,
+        eval_semaphore,
     );
     drop(remove_tree_force(&staged.leg_root));
 
@@ -1102,7 +1188,7 @@ fn complete_assigned_leg(
     let leg_best_score = executed.verified_best.as_ref().map(|(s, _, _)| *s);
 
     if let Some((score, ref winner_dir, winner_hash)) = executed.verified_best {
-        let beat_starting_seed = plan.direction.is_better(score, assignment.starting_score);
+        let beat_starting_seed = plan.is_significant_improvement(score, assignment.starting_score);
         let island_prev = guard.state.islands[slot_idx].best_score;
         let already_credited_island = (score - island_prev).abs() <= 1e-9
             && winner_hash == guard.state.islands[slot_idx].best_hash
@@ -1111,7 +1197,7 @@ fn complete_assigned_leg(
             SwarmMode::Greedy => beat_starting_seed,
             SwarmMode::Isolated => true,
         };
-        if (island_eligible && plan.direction.is_better(score, island_prev))
+        if (island_eligible && plan.is_significant_improvement(score, island_prev))
             || already_credited_island
         {
             let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
@@ -1122,7 +1208,7 @@ fn complete_assigned_leg(
         }
         let already_credited_global = guard.state.incumbent_leg == Some(assignment.leg_number)
             && (score - guard.state.incumbent_score).abs() <= 1e-9;
-        if plan.direction.is_better(score, guard.state.incumbent_score) {
+        if plan.is_significant_improvement(score, guard.state.incumbent_score) {
             promote_new_incumbent(opts, plan, winner_dir)?;
             guard.state.incumbent_score = score;
             guard.state.incumbent_leg = Some(assignment.leg_number);
@@ -1263,6 +1349,10 @@ fn choose_leg_model(models: &[String], leg_index: u32) -> Option<&str> {
     models.get(idx).map(String::as_str)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal leg staging helper with explicit host eval semaphore"
+)]
 fn stage_clean_leg<'a>(
     state_dir: &Path,
     plan: &Plan,
@@ -1271,6 +1361,7 @@ fn stage_clean_leg<'a>(
     hint: (Option<HintTier>, Option<f64>),
     leg_cap: NanoUsd,
     pool_logger: PoolEvalLogger,
+    eval_semaphore: Option<Arc<EvalSemaphore>>,
 ) -> Result<StagedLeg<'a>> {
     let (hint_tier, target) = hint;
     let base_dir = state_dir.join("base");
@@ -1299,6 +1390,14 @@ fn stage_clean_leg<'a>(
         timeout_secs: plan.eval_timeout_secs,
         started_unix_ms: 0,
     };
+    let policy = HostEvalPolicy {
+        heldout_eval_command: plan.heldout_eval_command.clone(),
+        heldout_timeout_secs: plan.effective_heldout_timeout_secs(),
+        min_abs_delta: plan.min_abs_delta,
+        min_rel_delta: plan.min_rel_delta,
+        max_keep_bytes: plan.max_keep_bytes,
+        eval_semaphore,
+    };
 
     let island_id = pool_logger.island;
     let (server, bin_dir) = WorkerEvalServer::start(
@@ -1306,6 +1405,7 @@ fn stage_clean_leg<'a>(
         &leg_root,
         host_leg_dir.clone(),
         spec,
+        policy,
         Some(pool_logger),
     )?;
     let eval_server = Some(server);
@@ -1588,6 +1688,7 @@ fn harvest_leg_candidates(
     leg_root: &Path,
     seed_hash: Option<u64>,
     leg_number: u32,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
 ) -> Option<(f64, PathBuf, u64)> {
     let base_dir = state_dir.join("base");
     let verify_scratch = state_dir
@@ -1611,13 +1712,16 @@ fn harvest_leg_candidates(
     }
     let mut best: Option<(f64, PathBuf, u64)> = None;
     for (idx, candidate_dir) in sources.iter().enumerate() {
-        let Ok(eval) = evaluate_clean(
+        let Ok(eval) = evaluate_clean_with_gate(
             &base_dir,
             candidate_dir,
             &plan.keep,
             &plan.eval_command,
             &verify_scratch,
             plan.eval_timeout_secs,
+            plan.max_keep_bytes,
+            eval_semaphore,
+            None,
         ) else {
             continue;
         };
@@ -1625,6 +1729,21 @@ fn harvest_leg_candidates(
             .as_ref()
             .is_none_or(|(prev, _, _)| plan.direction.is_better(eval.score, *prev));
         if take {
+            if let Some(ref heldout_cmd) = plan.heldout_eval_command {
+                let ho = verify_heldout_clean(
+                    &base_dir,
+                    candidate_dir,
+                    &plan.keep,
+                    heldout_cmd,
+                    &verify_scratch,
+                    plan.effective_heldout_timeout_secs(),
+                    eval_semaphore,
+                    None,
+                );
+                if !ho.is_ok_and(|res| res.passed) {
+                    continue;
+                }
+            }
             let staged = state_dir
                 .join("scratch")
                 .join(format!("verified-winner-{leg_number:04}-{idx}"));

@@ -37,9 +37,15 @@ fn target_policy_multi_tier_hints_and_mechanical_stall_headroom() {
         goal: "Minimize VLIW kernel cycles".to_owned(),
         keep: vec!["perf_takehome.py".to_owned()],
         eval_command: "python3 eval.py".to_owned(),
+        heldout_eval_command: None,
+        heldout_timeout_secs: None,
         direction: Direction::Minimize,
         unit: "cycles".to_owned(),
         baseline_score: 147_734.0,
+        min_abs_delta: 0.0,
+        min_rel_delta: 0.0,
+        max_keep_bytes: None,
+        exclude: Vec::new(),
         hint_first_leg: false,
         targets: Vec::new(),
         rationale: "Multi-tier LLM stretch target mode".to_owned(),
@@ -183,9 +189,15 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
         goal: "Minimize VLIW cycles".to_owned(),
         keep: vec!["perf_takehome.py".to_owned()],
         eval_command: "python3 eval.py".to_owned(),
+        heldout_eval_command: None,
+        heldout_timeout_secs: None,
         direction: Direction::Minimize,
         unit: "cycles".to_owned(),
         baseline_score: 147_734.0,
+        min_abs_delta: 0.0,
+        min_rel_delta: 0.0,
+        max_keep_bytes: None,
+        exclude: Vec::new(),
         hint_first_leg: false,
         targets: Vec::new(),
         rationale: "test".to_owned(),
@@ -208,6 +220,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
         score: 882.0,
         improved: true,
         elapsed_secs: Some(2_550.0),
+        heldout_passed: None,
     }];
     let ref_prompt = build_two_gate_referee_prompt(&plan, 887.0, &evals, &steps_vec, 4_320.0);
     assert!(ref_prompt.contains("(elapsed wall-clock: 72.0m)"));
@@ -224,16 +237,19 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             score: 885.0,
             improved: true,
             elapsed_secs: Some(600.0),
+            heldout_passed: None,
         },
         LoggedEvalEvent {
             score: 884.0,
             improved: false,
             elapsed_secs: Some(900.0),
+            heldout_passed: None,
         },
         LoggedEvalEvent {
             score: 882.0,
             improved: true,
             elapsed_secs: Some(1_800.0),
+            heldout_passed: None,
         },
     ];
     for i in 0..20 {
@@ -241,6 +257,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             score: 883.0 + f64::from(i % 3),
             improved: false,
             elapsed_secs: Some(1_920.0 + f64::from(i) * 60.0),
+            heldout_passed: None,
         });
     }
     let long_prompt = build_two_gate_referee_prompt(&plan, 887.0, &many_evals, &steps_vec, 4_320.0);
@@ -273,6 +290,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             score: 880.0 - f64::from(i),
             improved: true,
             elapsed_secs: Some(300.0 + f64::from(i) * 120.0),
+            heldout_passed: None,
         });
     }
     for i in 0..10 {
@@ -280,6 +298,7 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
             score: 875.0 + f64::from(i % 2),
             improved: false,
             elapsed_secs: Some(1_800.0 + f64::from(i) * 60.0),
+            heldout_passed: None,
         });
     }
     let staircase_prompt =
@@ -2211,6 +2230,489 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
     assert_eq!(legs[1]["starting_score"].as_f64(), Some(92.0));
     assert_eq!(legs[1]["leg_best_score"].as_f64(), Some(78.0));
     assert_eq!(legs[1]["turns"].as_u64(), Some(1));
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn eval_serial_prevents_concurrent_eval_overlap_across_parallel_workers() {
+    let root = make_temp_dir("eval-serial");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100.0\n").unwrap();
+
+    let lock_file = root.join("exclusive_gpu.lock");
+    let overlap_flag = root.join("overlap_detected");
+    let eval_script = root.join("exclusive_eval.py");
+    fs::write(
+        &eval_script,
+        format!(
+            r#"import os, pathlib, sys, time
+lock = pathlib.Path({:?})
+overlap = pathlib.Path({:?})
+try:
+    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.close(fd)
+except FileExistsError:
+    overlap.write_text("OVERLAP\n")
+    sys.stderr.write("CONCURRENT EVAL OVERLAP DETECTED\n")
+    sys.exit(2)
+try:
+    time.sleep(0.25)
+    ns = {{}}
+    exec(pathlib.Path("solver.py").read_text(), ns)
+    print(f"SCORE: {{ns['SCORE']}}")
+finally:
+    lock.unlink(missing_ok=True)
+"#,
+            lock_file.to_string_lossy(),
+            overlap_flag.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let mock_nc = root.join("mock_nc_serial.py");
+    fs::write(
+        &mock_nc,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+
+args = sys.argv[1:]
+if "-C" in args:
+    os.chdir(args[args.index("-C") + 1])
+
+prompt = sys.stdin.read()
+def emit(seq, typ, payload):
+    print(json.dumps({"protocol_version":1,"request_id":"r1","seq":seq,"type":typ,"payload":payload}), flush=True)
+
+if "stretch target" in prompt.lower() and "json" in prompt.lower():
+    emit(1, "assistant.message", {"text": json.dumps({"target": 60, "direction": "minimize", "hint": "below 60"})})
+    emit(2, "run.completed", {"status":"completed","cost_usd":0.01})
+    sys.exit(0)
+
+slot = int(os.environ.get("NANOCLIMB_WORKER_SLOT", "0"))
+new_score = 70.0 - slot * 5.0
+pathlib.Path("solver.py").write_text(f"SCORE = {new_score}\n")
+res = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+if res.returncode != 0:
+    sys.stderr.write(res.stderr)
+    sys.exit(1)
+emit(1, "model.call.completed", {"call_index":1,"model":"claude-opus-5-5","usage":{"input_tokens":4000,"output_tokens":200,"cost":1.0}})
+emit(2, "run.completed", {"status":"completed","cost_usd":1.0})
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let eval_cmd = format!("python3 '{}'", eval_script.display());
+    let out = Command::new(bin)
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            &eval_cmd,
+            "--min",
+            "--workers",
+            "2",
+            "--eval-serial",
+            "--legs",
+            "2",
+            "--no-referee",
+            "--yes",
+            "Minimize score with serialized GPU eval",
+        ])
+        .output()
+        .expect("run eval-serial e2e test");
+    assert!(
+        out.status.success(),
+        "eval-serial failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !overlap_flag.exists(),
+        "eval-serial allowed overlapping concurrent evaluations"
+    );
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(65.0));
+
+    // Reject conflicting --eval-serial + --eval-concurrency 2:
+    let mut o = Vec::new();
+    let mut e = Vec::new();
+    let bad = dispatch(
+        [
+            "run",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--eval-serial",
+            "--eval-concurrency",
+            "2",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+        &mut o,
+        &mut e,
+    );
+    assert!(bad.is_err());
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn heldout_eval_blocks_boundary_goodharting_without_leaking_diagnostics() {
+    let root = make_temp_dir("heldout-gate");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100.0\nHELDOUT_OK = True\n").unwrap();
+
+    let primary_eval = root.join("primary_eval.py");
+    fs::write(
+        &primary_eval,
+        r#"import pathlib
+ns = {}
+exec(pathlib.Path("solver.py").read_text(), ns)
+print(f"SCORE: {ns['SCORE']}")
+"#,
+    )
+    .unwrap();
+    let heldout_eval = root.join("heldout_eval.py");
+    fs::write(
+        &heldout_eval,
+        r#"import pathlib, sys
+ns = {}
+exec(pathlib.Path("solver.py").read_text(), ns)
+if not ns.get("HELDOUT_OK", False):
+    sys.stderr.write("SECRET_OLED_SCENE_H3_P999=9_DO_NOT_LEAK\n")
+    sys.exit(1)
+print(f"SCORE: {ns['SCORE'] + 1.5}")
+"#,
+    )
+    .unwrap();
+
+    let worker_eval_log = root.join("worker_eval_stderr.txt");
+    let mock_nc = root.join("mock_nc_heldout.py");
+    fs::write(
+        &mock_nc,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+
+args = sys.argv[1:]
+if "-C" in args:
+    os.chdir(args[args.index("-C") + 1])
+_ = sys.stdin.read()
+
+def emit(seq, typ, payload):
+    print(json.dumps({{"protocol_version":1,"request_id":"r1","seq":seq,"type":typ,"payload":payload}}), flush=True)
+
+# Candidate 1: 80.0 (passes held-out) -> should be checkpointed & preserved!
+pathlib.Path("solver.py").write_text("SCORE = 80.0\nHELDOUT_OK = True\n")
+r1 = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+assert r1.returncode == 0, r1.stderr
+
+# Candidate 2: 50.0 (Goodharts primary, FAILS hidden held-out) -> must NOT overwrite Candidate 1
+# and must NOT leak SECRET_OLED diagnostics!
+pathlib.Path("solver.py").write_text("SCORE = 50.0\nHELDOUT_OK = False\n")
+r2 = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+assert r2.returncode == 0, r2.stderr
+
+pathlib.Path({:?}).write_text(r1.stderr + "\n---\n" + r2.stdout + "\n" + r2.stderr)
+emit(1, "model.call.completed", {{"call_index":1,"model":"gpt-6.3-astra","usage":{{"input_tokens":5000,"output_tokens":300,"cost":1.0}}}})
+emit(2, "run.completed", {{"status":"completed","cost_usd":1.0}})
+"#,
+            worker_eval_log.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let primary_cmd = format!("python3 '{}'", primary_eval.display());
+    let heldout_cmd = format!("python3 '{}'", heldout_eval.display());
+    let out = Command::new(bin)
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            &primary_cmd,
+            "--heldout-eval",
+            &heldout_cmd,
+            "--min",
+            "--legs",
+            "1",
+            "--no-referee",
+            "--yes",
+            "Minimize score without failing hidden heldout",
+        ])
+        .output()
+        .expect("run heldout e2e test");
+    assert!(
+        out.status.success(),
+        "heldout e2e failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Candidate 1 (80.0) was preserved as incumbent; Candidate 2 (50.0) was blocked even though
+    // it remained in `work/solver.py` at leg end!
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(80.0));
+    assert_eq!(st["heldout_eval_enabled"].as_bool(), Some(true));
+
+    // Worker output saw opaque rejection and ZERO leakage of held-out stderr:
+    let seen_by_worker = fs::read_to_string(&worker_eval_log).unwrap();
+    assert!(seen_by_worker.contains("not promoted: failed hidden verification"));
+    assert!(
+        !seen_by_worker.contains("SECRET_OLED"),
+        "heldout diagnostics leaked into worker output: {seen_by_worker}"
+    );
+
+    // `nanoclimb eval --best --heldout` confirms heldout_passed=true and parses optional score:
+    let mut eval_out = Vec::new();
+    let mut eval_err = Vec::new();
+    dispatch(
+        [
+            "eval",
+            "--cd",
+            repo.to_str().unwrap(),
+            "--best",
+            "--heldout",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+        &mut eval_out,
+        &mut eval_err,
+    )
+    .expect("eval --best --heldout");
+    let eval_json: Value = serde_json::from_slice(&eval_out).unwrap();
+    assert_eq!(eval_json["score"].as_f64(), Some(80.0));
+    assert_eq!(eval_json["heldout_passed"].as_bool(), Some(true));
+    assert_eq!(eval_json["heldout_score"].as_f64(), Some(81.5));
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn noise_floor_max_keep_bytes_and_gitignore_exclude_workspace_snapshot() {
+    let root = make_temp_dir("noise-and-gitignore");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("target/debug")).unwrap();
+    fs::create_dir_all(repo.join(".zig-cache/o")).unwrap();
+    fs::create_dir_all(repo.join("extra_artifacts")).unwrap();
+    fs::write(repo.join(".gitignore"), "target/\n.zig-cache/\n").unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100.0\n").unwrap();
+    fs::write(repo.join("target/debug/huge.bin"), "ignored-build-artifact").unwrap();
+    fs::write(repo.join(".zig-cache/o/cache.bin"), "ignored-zig-cache").unwrap();
+    fs::write(repo.join("extra_artifacts/junk.dat"), "excluded-via-flag").unwrap();
+
+    // Initialize git repo so `.gitignore` is active via `git ls-files --ignored`:
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .expect("git init");
+    assert!(git_init.success());
+
+    let eval_script = root.join("eval.py");
+    fs::write(
+        &eval_script,
+        r#"import pathlib
+ns = {}
+exec(pathlib.Path("solver.py").read_text(), ns)
+print(f"SCORE: {ns['SCORE']}")
+"#,
+    )
+    .unwrap();
+
+    let mock_nc = root.join("mock_nc_noise.py");
+    fs::write(
+        &mock_nc,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+
+args = sys.argv[1:]
+if "-C" in args:
+    os.chdir(args[args.index("-C") + 1])
+_ = sys.stdin.read()
+
+def emit(seq, typ, payload):
+    print(json.dumps({"protocol_version":1,"request_id":"r1","seq":seq,"type":typ,"payload":payload}), flush=True)
+
+# Verify gitignored & --exclude directories were never copied into clean worker workspace:
+assert not pathlib.Path("target").exists(), "target/ leaked into worker workspace"
+assert not pathlib.Path(".zig-cache").exists(), ".zig-cache/ leaked into worker workspace"
+assert not pathlib.Path("extra_artifacts").exists(), "extra_artifacts/ leaked into worker workspace"
+
+# 1. Oversized blob (>120 bytes) must be rejected by --max-keep-bytes:
+pathlib.Path("solver.py").write_text("SCORE = 10.0\n# " + ("A" * 300) + "\n")
+r_blob = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+assert r_blob.returncode != 0 and "max-keep-bytes" in r_blob.stderr, r_blob.stderr
+
+# 2. Tiny 1% jitter improvement (100.0 -> 99.0) must NOT clear --min-rel-delta 0.05:
+pathlib.Path("solver.py").write_text("SCORE = 99.0\n")
+r_jitter = subprocess.run(["nanoclimb-eval"], capture_output=True, text=True)
+assert r_jitter.returncode == 0, r_jitter.stderr
+
+emit(1, "model.call.completed", {"call_index":1,"model":"claude-opus-5-5","usage":{"input_tokens":2000,"output_tokens":100,"cost":1.0}})
+emit(2, "run.completed", {"status":"completed","cost_usd":1.0})
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let eval_cmd = format!("python3 '{}'", eval_script.display());
+    let out = Command::new(bin)
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            &eval_cmd,
+            "--min",
+            "--min-rel-delta",
+            "0.05",
+            "--max-keep-bytes",
+            "120",
+            "--exclude",
+            "extra_artifacts",
+            "--legs",
+            "1",
+            "--no-referee",
+            "--yes",
+            "Verify noise floor, size gate, and gitignore exclusion",
+        ])
+        .output()
+        .expect("run noise-floor e2e test");
+    assert!(
+        out.status.success(),
+        "noise-floor e2e failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Base snapshot also excluded gitignored & --exclude dirs:
+    assert!(!repo.join(".nanoclimb/base/target").exists());
+    assert!(!repo.join(".nanoclimb/base/.zig-cache").exists());
+    assert!(!repo.join(".nanoclimb/base/extra_artifacts").exists());
+
+    // 99.0 (1% gain) was below the 5% relative noise floor -> incumbent stayed at 100.0 & stall incremented:
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(100.0));
+    assert_eq!(st["pool_consecutive_stalls"].as_u64(), Some(1));
+    assert_eq!(st["min_rel_delta"].as_f64(), Some(0.05));
+    assert_eq!(st["max_keep_bytes"].as_u64(), Some(120));
+
+    drop(remove_tree_force(&root));
+}
+
+#[cfg(unix)]
+#[test]
+fn terminate_process_group_reaps_surviving_grandchild_processes() {
+    let root = make_temp_dir("reap-grandchild");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("solver.py"), "SCORE = 100.0\n").unwrap();
+
+    let eval_script = root.join("eval.py");
+    fs::write(&eval_script, "print('SCORE: 100.0')\n").unwrap();
+
+    let grandchild_pid_file = root.join("grandchild.pid");
+    let mock_nc = root.join("mock_nc_grandchild.py");
+    fs::write(
+        &mock_nc,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, signal, subprocess, sys, time
+
+# Spawn a grandchild that traps/ignores SIGTERM so only group SIGKILL reaps it!
+gc = subprocess.Popen(
+    ["python3", "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+pathlib.Path({:?}).write_text(str(gc.pid))
+
+# Emit cost exceeding leg cap ($1.00) so nanoclimb triggers terminate_process_group, then exit leader quickly on SIGTERM:
+print(json.dumps({{"protocol_version":1,"request_id":"r1","seq":1,"type":"model.call.completed","payload":{{"call_index":1,"model":"claude-opus-5-5","usage":{{"input_tokens":5000,"output_tokens":200,"cost":2.0}}}}}}), flush=True)
+time.sleep(5)
+"#,
+            grandchild_pid_file.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let eval_cmd = format!("python3 '{}'", eval_script.display());
+    let out = Command::new(bin)
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            &eval_cmd,
+            "--min",
+            "--leg-usd",
+            "1",
+            "--legs",
+            "1",
+            "--no-referee",
+            "--yes",
+            "Reap SIGTERM-ignoring grandchild",
+        ])
+        .output()
+        .expect("run grandchild reap e2e test");
+    assert!(
+        out.status.success(),
+        "grandchild reap e2e failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let pid_text = fs::read_to_string(&grandchild_pid_file)
+        .expect("grandchild pid recorded")
+        .trim()
+        .to_owned();
+    let alive = Command::new("/bin/kill")
+        .args(["-s", "0", "--", &pid_text])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !alive,
+        "SIGTERM-ignoring grandchild PID {pid_text} survived terminate_process_group"
+    );
 
     drop(remove_tree_force(&root));
 }
