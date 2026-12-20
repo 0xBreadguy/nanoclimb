@@ -594,12 +594,15 @@ fn maybe_trigger_referee_reset(
     }
     let current_steps = telemetry.steps();
     let total_steps = hook.prior_steps.len() + current_steps.len();
-    if total_steps < MIN_CALLS_BEFORE_REFEREE {
-        return false;
-    }
     let live_ctx = telemetry.live_context_tokens();
     if live_ctx > hook.peak_ctx {
         hook.peak_ctx = live_ctx;
+    }
+    if total_steps < MIN_CALLS_BEFORE_REFEREE {
+        if live_ctx > 0 {
+            hook.last_check_ctx = live_ctx;
+        }
+        return false;
     }
     let effective_model = hook
         .model

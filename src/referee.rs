@@ -112,6 +112,7 @@ pub(crate) fn evaluate_two_gate_referee(
     let _ = fs::create_dir_all(&empty_work);
     let isolated_home = stage_isolated_agent_home(&home_dir).ok();
 
+    let stateless_args = strip_worker_tool_args(params.extra_nc_args);
     let mut turn_req = AgentTurnRequest {
         nc_bin: params.nc_bin,
         work_dir: &empty_work,
@@ -122,7 +123,7 @@ pub(crate) fn evaluate_two_gate_referee(
         thinking: params.thinking.or(Some(DEFAULT_REFEREE_THINKING)),
         ephemeral: true,
         resume_session_id: None,
-        extra_nc_args: params.extra_nc_args,
+        extra_nc_args: &stateless_args,
         extra_path_dir: None,
         prior_cost: NanoUsd::ZERO,
         cost_cap: None,
@@ -230,23 +231,55 @@ pub fn build_two_gate_referee_prompt(
     let seed_entry = format!("inherited_seed={}", format_score(starting_score));
     let mut eval_items = Vec::with_capacity(eval_events.len());
     let mut any_improvement = false;
+    let mut valid_count: usize = 0;
+    let mut failed_count: usize = 0;
+    let mut rejected_count: usize = 0;
     for (idx, ev) in eval_events.iter().enumerate() {
-        let is_imp = plan.direction.is_better(ev.score, best_so_far);
+        let time_tag = ev.elapsed_secs.map_or_else(String::new, |secs| {
+            format!("@{}", format_elapsed_minutes(secs))
+        });
+        if ev.failed {
+            failed_count = failed_count.saturating_add(1);
+            eval_items.push((format!("eval#{}{time_tag}:FAILED", idx + 1), false));
+            continue;
+        }
+        if ev.heldout_passed == Some(false) {
+            rejected_count = rejected_count.saturating_add(1);
+            eval_items.push((
+                format!(
+                    "eval#{}{time_tag}:{} [REJECTED]",
+                    idx + 1,
+                    format_score(ev.score)
+                ),
+                false,
+            ));
+            continue;
+        }
+        valid_count = valid_count.saturating_add(1);
+        let is_imp = plan.is_significant_improvement(ev.score, best_so_far);
         if is_imp {
             best_so_far = ev.score;
             any_improvement = true;
         }
-        let is_best = is_imp || ev.improved;
-        let tag = if is_best { " [NEW BEST]" } else { "" };
-        let time_tag = ev.elapsed_secs.map_or_else(String::new, |secs| {
-            format!("@{}", format_elapsed_minutes(secs))
-        });
+        let tag = if is_imp { " [NEW BEST]" } else { "" };
         eval_items.push((
             format!("eval#{}{time_tag}:{}{tag}", idx + 1, format_score(ev.score)),
-            is_best,
+            is_imp,
         ));
     }
     let submissions_summary = summarize_eval_entries(&seed_entry, &eval_items);
+    let attempts_summary = if eval_events.is_empty() {
+        "0 submissions so far".to_owned()
+    } else {
+        let mut parts = vec![format!("{valid_count} valid")];
+        if failed_count > 0 {
+            parts.push(format!("{failed_count} failed"));
+        }
+        if rejected_count > 0 {
+            parts.push(format!("{rejected_count} rejected"));
+        }
+        format!("{} ({})", eval_events.len(), parts.join(", "))
+    };
     let best_score_str = format!("{}{unit}", format_score(best_so_far));
     let imp_status = if any_improvement {
         "improved over inherited seed in this session"
@@ -285,6 +318,7 @@ pub fn build_two_gate_referee_prompt(
          {task_summary}\n\n\
          === SESSION PROGRESS SO FAR ===\n\
          Total tool calls executed in this session: {total_calls} (elapsed wall-clock: {elapsed_str})\n\
+         Evaluations attempted: {attempts_summary}\n\
          Verified evaluations so far (chronological): {submissions_summary}\n\
          Best verified score so far: {best_score_str} ({imp_status})\n\n\
          === EARLIER SESSION CODE-EDIT MILESTONES (STEPS 1 .. {earlier_end}) ===\n\
@@ -450,6 +484,7 @@ pub(crate) fn generate_dynamic_stretch_target(req: &StretchHintRequest<'_>) -> (
     let _ = fs::create_dir_all(&empty_work);
     let isolated_home = stage_isolated_agent_home(&home_dir).ok();
 
+    let stateless_args = strip_worker_tool_args(req.extra_nc_args);
     let mut turn_req = AgentTurnRequest {
         nc_bin: req.nc_bin,
         work_dir: &empty_work,
@@ -460,7 +495,7 @@ pub(crate) fn generate_dynamic_stretch_target(req: &StretchHintRequest<'_>) -> (
         thinking: req.thinking.or(Some(DEFAULT_REFEREE_THINKING)),
         ephemeral: true,
         resume_session_id: None,
-        extra_nc_args: req.extra_nc_args,
+        extra_nc_args: &stateless_args,
         extra_path_dir: None,
         prior_cost: NanoUsd::ZERO,
         cost_cap: None,
@@ -601,6 +636,26 @@ pub(crate) fn fallback_stretch_target(
         }
         Direction::Maximize => current_best + delta,
     }
+}
+
+pub(crate) fn strip_worker_tool_args(extra_nc_args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(extra_nc_args.len());
+    let mut skip_next = false;
+    for arg in extra_nc_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--direct-tools" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--direct-tools=") || arg == "--code-mode" {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 pub(crate) fn extract_json_object<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {

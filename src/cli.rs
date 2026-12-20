@@ -13,7 +13,8 @@ use crate::{
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
-        evaluate_clean_with_gate, run_worker_eval, run_worker_eval_via_ipc, verify_heldout_clean,
+        evaluate_clean_with_gate, read_pool_eval_events, run_worker_eval, run_worker_eval_via_ipc,
+        verify_heldout_clean,
     },
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
@@ -824,6 +825,7 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "duration_ms": outcome.duration_ms,
         "source": if parsed.flag("best") { "best" } else { "workspace" },
     });
+    let heldout_failed = heldout_outcome.as_ref().is_some_and(|ho| !ho.passed);
     if let Some(ho) = heldout_outcome
         && let Some(obj) = report.as_object_mut()
     {
@@ -835,7 +837,15 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
     }
     let text = serde_json::to_string_pretty(&report)
         .map_err(|err| Error::json("serialize eval report", err))?;
-    writeln!(out, "{text}").map_err(|err| Error::io("write eval report", Path::new("stdout"), err))
+    writeln!(out, "{text}")
+        .map_err(|err| Error::io("write eval report", Path::new("stdout"), err))?;
+    if heldout_failed {
+        return Err(Error::EvalFailed {
+            code: None,
+            detail: "held-out verification failed".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
@@ -854,6 +864,24 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         TargetChoice::Milestone(val) => json!(val),
         TargetChoice::DynamicStretch => json!("multi_tier_llm_stretch_hint"),
     };
+    let pool_events = read_pool_eval_events(&state_dir);
+    let evals_attempted = pool_events.len();
+    let evals_failed = pool_events.iter().filter(|ev| ev.eval_failed).count();
+    let evals_passed = evals_attempted.saturating_sub(evals_failed);
+    let heldout_checks = pool_events
+        .iter()
+        .filter(|ev| ev.heldout_passed.is_some())
+        .count();
+    let heldout_passed = pool_events
+        .iter()
+        .filter(|ev| ev.heldout_passed == Some(true))
+        .count();
+    let heldout_rejections = pool_events
+        .iter()
+        .filter(|ev| ev.heldout_passed == Some(false))
+        .count();
+    let last_heldout_score = pool_events.iter().rev().find_map(|ev| ev.heldout_score);
+
     let status = json!({
         "goal": plan.goal,
         "keep": plan.keep,
@@ -870,6 +898,15 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "total_budget_usd": plan.total_budget_usd,
         "total_spent_usd": state.total_spent_usd,
         "heldout_eval_enabled": plan.heldout_eval_command.is_some(),
+        "eval_telemetry": {
+            "evals_attempted": evals_attempted,
+            "evals_passed": evals_passed,
+            "evals_failed": evals_failed,
+            "heldout_checks": heldout_checks,
+            "heldout_passed": heldout_passed,
+            "heldout_rejections": heldout_rejections,
+            "last_heldout_score": last_heldout_score,
+        },
         "min_abs_delta": plan.min_abs_delta,
         "min_rel_delta": plan.min_rel_delta,
         "max_keep_bytes": plan.max_keep_bytes,

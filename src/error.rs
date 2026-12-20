@@ -21,6 +21,7 @@ pub enum Error {
         phase: &'static str,
         detail: String,
     },
+    Auth(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -63,6 +64,7 @@ impl fmt::Display for Error {
             Self::AgentFailed { phase, detail } => {
                 write!(formatter, "{phase} agent failed: {detail}")
             }
+            Self::Auth(detail) => write!(formatter, "authentication failed: {detail}"),
         }
     }
 }
@@ -75,7 +77,8 @@ impl std::error::Error for Error {
             Self::Usage(_)
             | Self::PlanInvalid(_)
             | Self::EvalFailed { .. }
-            | Self::AgentFailed { .. } => None,
+            | Self::AgentFailed { .. }
+            | Self::Auth(_) => None,
         }
     }
 }

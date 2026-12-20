@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -172,15 +173,122 @@ fn is_safe_credential_entry(lower_name: &str) -> bool {
         || lower_name.contains("login")
 }
 
-/// Copies a credential file as an independent read-only (`0444`) regular file—never a symlink to
-/// the host's live mutable file—and strips single-use OAuth `refreshToken` fields when a non-empty
-/// `accessToken` is present so concurrent worker processes cannot trigger OAuth rotation races.
+/// Checks whether host Claude OAuth credentials (`.credentials.json`) are expired or expiring
+/// soon before staging isolated worker homes (which strip `refreshToken` so workers cannot refresh
+/// mid-leg). Skipped automatically when `ANTHROPIC_API_KEY` is set or when `model` explicitly
+/// targets a non-Claude provider.
+///
+/// # Errors
+///
+/// Returns [`Error::Auth`] if an applicable `claudeAiOauth.expiresAt` timestamp is already expired.
+pub(crate) fn check_claude_oauth_preflight(
+    model: Option<&str>,
+    leg_timeout_secs: u64,
+) -> Result<Option<String>> {
+    if !is_claude_oauth_applicable(model) {
+        return Ok(None);
+    }
+    if std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|val| !val.is_empty()) {
+        return Ok(None);
+    }
+    let real_user_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from);
+    let Some(host_claude_dir) = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| real_user_home.map(|h| h.join(".claude")))
+    else {
+        return Ok(None);
+    };
+    let creds_path = host_claude_dir.join(".credentials.json");
+    let Ok(raw) = fs::read(&creds_path) else {
+        return Ok(None);
+    };
+    let Some(expires_secs) = parse_claude_oauth_expires_secs(&raw) else {
+        return Ok(None);
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_secs());
+    if expires_secs <= now_secs {
+        return Err(Error::Auth(format!(
+            "Claude OAuth access token in {} has expired; refresh credentials before running nanoclimb",
+            creds_path.display()
+        )));
+    }
+    let remaining_secs = expires_secs.saturating_sub(now_secs);
+    let warn_window_secs = leg_timeout_secs.clamp(60, 3_600);
+    if remaining_secs < warn_window_secs {
+        let mins = remaining_secs / 60;
+        return Ok(Some(format!(
+            "Claude OAuth access token in {} expires in ~{mins}m (worker homes strip refreshToken and cannot auto-refresh mid-leg); consider refreshing before long runs",
+            creds_path.display()
+        )));
+    }
+    Ok(None)
+}
+
+fn is_claude_oauth_applicable(model: Option<&str>) -> bool {
+    let Some(name) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("claude")
+        || lower.contains("anthropic")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+        || lower.contains("fable")
+}
+
+fn parse_claude_oauth_expires_secs(raw: &[u8]) -> Option<u64> {
+    let parsed: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let oauth = parsed.get("claudeAiOauth")?.as_object()?;
+    let has_access = oauth
+        .get("accessToken")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|tok| !tok.trim().is_empty());
+    if !has_access {
+        return None;
+    }
+    let raw_val = oauth.get("expiresAt")?;
+    let ts = if let Some(u) = raw_val.as_u64() {
+        u
+    } else if let Some(i) = raw_val.as_i64() {
+        u64::try_from(i).ok()?
+    } else {
+        let f = raw_val.as_f64()?;
+        if !f.is_finite() || f < 0.0 {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked finite non-negative unix timestamp"
+        )]
+        {
+            f as u64
+        }
+    };
+    if ts >= 100_000_000_000 {
+        Some(ts / 1_000)
+    } else {
+        Some(ts)
+    }
+}
+
+/// Copies a credential file as an independent owner-read-only (`0400`) regular file—never a symlink
+/// to the host's live mutable file—and strips single-use OAuth `refreshToken` fields when a
+/// non-empty `accessToken` is present so concurrent worker processes cannot trigger OAuth rotation
+/// races.
 fn stage_sanitized_credentials_copy(src: &Path, dst: &Path) -> Result<()> {
     let raw = fs::read(src).map_err(|err| Error::io("read credential file", src, err))?;
     let out_bytes = sanitize_oauth_refresh_token(&raw).unwrap_or(raw);
     fs::write(dst, out_bytes)
         .map_err(|err| Error::io("write isolated credential file", dst, err))?;
-    set_readonly_file(dst);
+    set_owner_readonly_file(dst);
     Ok(())
 }
 
@@ -221,6 +329,10 @@ fn sanitize_oauth_refresh_token(raw: &[u8]) -> Option<Vec<u8>> {
 
 pub(crate) fn set_readonly_file(path: &Path) {
     set_readonly_file_impl(path);
+}
+
+fn set_owner_readonly_file(path: &Path) {
+    set_owner_readonly_file_impl(path);
 }
 
 #[cfg(not(unix))]
@@ -289,6 +401,12 @@ fn set_readonly_file_impl(path: &Path) {
     drop(fs::set_permissions(path, fs::Permissions::from_mode(mode)));
 }
 
+#[cfg(unix)]
+fn set_owner_readonly_file_impl(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    drop(fs::set_permissions(path, fs::Permissions::from_mode(0o400)));
+}
+
 #[cfg(all(unix, not(unix)))]
 fn set_readonly_dir_impl(path: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -324,6 +442,11 @@ fn set_readonly_file_impl(path: &Path) {
         perms.set_readonly(true);
         drop(fs::set_permissions(path, perms));
     }
+}
+
+#[cfg(not(unix))]
+fn set_owner_readonly_file_impl(path: &Path) {
+    set_readonly_file_impl(path);
 }
 
 #[cfg(not(unix))]
