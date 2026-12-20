@@ -49,12 +49,33 @@ impl Direction {
     }
 
     pub fn is_better(self, candidate: f64, incumbent: f64) -> bool {
+        self.is_better_with_floor(candidate, incumbent, 0.0, 0.0)
+    }
+
+    pub fn is_better_with_floor(
+        self,
+        candidate: f64,
+        incumbent: f64,
+        min_abs_delta: f64,
+        min_rel_delta: f64,
+    ) -> bool {
         if !candidate.is_finite() || !incumbent.is_finite() {
             return false;
         }
+        let abs_floor = if min_abs_delta.is_finite() && min_abs_delta > 0.0 {
+            min_abs_delta
+        } else {
+            0.0
+        };
+        let rel_floor = if min_rel_delta.is_finite() && min_rel_delta > 0.0 {
+            min_rel_delta * incumbent.abs()
+        } else {
+            0.0
+        };
+        let threshold = MIN_ABSOLUTE_SCORE_DELTA.max(abs_floor).max(rel_floor);
         match self {
-            Self::Minimize => candidate < incumbent - MIN_ABSOLUTE_SCORE_DELTA,
-            Self::Maximize => candidate > incumbent + MIN_ABSOLUTE_SCORE_DELTA,
+            Self::Minimize => candidate < incumbent - threshold,
+            Self::Maximize => candidate > incumbent + threshold,
         }
     }
 }
@@ -180,14 +201,34 @@ pub enum TargetChoice {
     DynamicStretch,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires taking &T"
+)]
+const fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Plan {
     pub goal: String,
     pub keep: Vec<String>,
     pub eval_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_eval_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_timeout_secs: Option<u64>,
     pub direction: Direction,
     pub unit: String,
     pub baseline_score: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub min_abs_delta: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub min_rel_delta: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_keep_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     #[serde(default)]
     pub hint_first_leg: bool,
     /// Optional user-edited milestone overrides. Empty by default so each reset computes a fresh
@@ -231,10 +272,48 @@ impl Plan {
                 "eval_command must not be empty".to_owned(),
             ));
         }
+        if let Some(ref heldout) = self.heldout_eval_command
+            && heldout.trim().is_empty()
+        {
+            return Err(Error::PlanInvalid(
+                "heldout_eval_command must not be empty when set".to_owned(),
+            ));
+        }
+        if let Some(timeout) = self.heldout_timeout_secs
+            && timeout == 0
+        {
+            return Err(Error::PlanInvalid(
+                "heldout_timeout_secs must be at least 1 when set".to_owned(),
+            ));
+        }
         if !self.baseline_score.is_finite() {
             return Err(Error::PlanInvalid(
                 "baseline_score must be finite".to_owned(),
             ));
+        }
+        if !self.min_abs_delta.is_finite() || self.min_abs_delta < 0.0 {
+            return Err(Error::PlanInvalid(
+                "min_abs_delta must be finite and >= 0".to_owned(),
+            ));
+        }
+        if !self.min_rel_delta.is_finite() || self.min_rel_delta < 0.0 {
+            return Err(Error::PlanInvalid(
+                "min_rel_delta must be finite and >= 0".to_owned(),
+            ));
+        }
+        if let Some(max_bytes) = self.max_keep_bytes
+            && max_bytes == 0
+        {
+            return Err(Error::PlanInvalid(
+                "max_keep_bytes must be at least 1 when set".to_owned(),
+            ));
+        }
+        for pat in &self.exclude {
+            if pat.trim().is_empty() {
+                return Err(Error::PlanInvalid(
+                    "exclude pattern must not be empty".to_owned(),
+                ));
+            }
         }
         if self.leg_budget_usd.is_zero() {
             return Err(Error::PlanInvalid(
@@ -254,6 +333,22 @@ impl Plan {
             ));
         }
         self.validate_explicit_targets()
+    }
+
+    pub fn is_significant_improvement(&self, candidate: f64, incumbent: f64) -> bool {
+        self.direction.is_better_with_floor(
+            candidate,
+            incumbent,
+            self.min_abs_delta,
+            self.min_rel_delta,
+        )
+    }
+
+    pub const fn effective_heldout_timeout_secs(&self) -> u64 {
+        match self.heldout_timeout_secs {
+            Some(secs) => secs,
+            None => self.eval_timeout_secs,
+        }
     }
 
     fn validate_explicit_targets(&self) -> Result<()> {

@@ -15,7 +15,7 @@ use std::{
 use crate::{
     cost::{NanoUsd, StepDigest, TurnTelemetry, default_context_window_tokens},
     error::{Error, Result},
-    eval::{configure_process_group, tail_chars, terminate_process_group},
+    eval::{ChildGroupGuard, configure_process_group, tail_chars, terminate_process_group},
     plan::Plan,
     referee::{
         CONTEXT_CHECK_FRACTION_DIVISOR, MIN_CALLS_BEFORE_REFEREE, RefereeCheckRecord,
@@ -238,21 +238,22 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
     let mut command = build_exec_command(req);
     configure_process_group(&mut command);
     let started = Instant::now();
-    let mut child = command.spawn().map_err(|err| {
+    let child = command.spawn().map_err(|err| {
         Error::io(
             "spawn nanocode exec (set --nc or $NANOCLIMB_NC)",
             req.nc_bin,
             err,
         )
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut child_guard = ChildGroupGuard::new(child);
+    if let Some(mut stdin) = child_guard.child_mut().stdin.take() {
         let prompt_bytes = req.prompt.as_bytes().to_vec();
         thread::spawn(move || {
             drop(stdin.write_all(&prompt_bytes));
         });
     }
     let (tx, rx) = mpsc::sync_channel::<String>(STDOUT_CHANNEL_CAPACITY);
-    let stdout_pipe = child.stdout.take();
+    let stdout_pipe = child_guard.child_mut().stdout.take();
     thread::spawn(move || {
         let Some(pipe) = stdout_pipe else {
             return;
@@ -266,7 +267,7 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
     });
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_buf_writer = Arc::clone(&stderr_buf);
-    let stderr_pipe = child.stderr.take();
+    let stderr_pipe = child_guard.child_mut().stderr.take();
     thread::spawn(move || {
         let Some(mut pipe) = stderr_pipe else {
             return;
@@ -289,8 +290,14 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
         }
     });
     let mut log_file = open_optional_log(req.event_log_path)?;
-    let (stop_reason, telemetry, exit_code) =
-        pump_events(&mut child, &rx, req, started, log_file.as_mut())?;
+    let (stop_reason, telemetry, exit_code) = pump_events(
+        child_guard.child_mut(),
+        &rx,
+        req,
+        started,
+        log_file.as_mut(),
+    )?;
+    child_guard.disarm();
     drop(rx);
     thread::sleep(Duration::from_millis(STDERR_DRAIN_WAIT_MS));
     let stderr_tail = {

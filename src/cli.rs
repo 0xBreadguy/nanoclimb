@@ -12,7 +12,9 @@ use crate::{
     agent::resolve_nanocode_binary,
     cost::NanoUsd,
     error::{Error, Result},
-    eval::{evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
+    eval::{
+        evaluate_clean_with_gate, run_worker_eval, run_worker_eval_via_ipc, verify_heldout_clean,
+    },
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
@@ -28,7 +30,7 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 14] = [
+const BOOLEAN_FLAGS: [&str; 16] = [
     "help",
     "version",
     "yes",
@@ -43,6 +45,8 @@ const BOOLEAN_FLAGS: [&str; 14] = [
     "code-mode",
     "no-codesign",
     "codesign",
+    "eval-serial",
+    "heldout",
 ];
 
 const VERSION_BANNER: &str = concat!("nanoclimb ", env!("CARGO_PKG_VERSION"));
@@ -71,6 +75,8 @@ options:
       --codesign                   keep nanocode's default codesign prompt & finish-check additions
       --nc-arg ARG                 extra flag forwarded to nanocode exec (repeatable)
       --workers N                  parallel worker slots (default: 1; >1 runs asynchronous greedy swarm)
+      --eval-concurrency N         max concurrent clean evaluations across workers (default: 0=unlimited; 1=serial)
+      --eval-serial                shorthand for --eval-concurrency 1 (exclusive GPU / hardware-timing evals)
       --swarm-mode MODE            swarm topology: greedy (default, shared global best) or isolated (independent chains)
       --seed-dir DIR               verify and initialize slot lineages from directory containing keep file(s) (repeatable)
       --budget-usd USD             total USD cap across all legs (saved to plan.json; hot-editable mid-run without restart)
@@ -82,11 +88,18 @@ options:
       --no-referee                 disable live Two-Gate referee checks (run fixed --leg-usd legs)
       --keep PATH                  fix submission file path (repeatable; skips Setup Agent when combined with --eval & --min/--max)
       --eval CMD                   fix read-only evaluator command
+      --heldout-eval CMD           host-only opaque promotion gate command (exit 0=pass; never shown to workers)
+      --heldout-timeout SECS       per-heldout-evaluation timeout in seconds (default: --eval-timeout)
+      --min-abs-delta FLOAT        minimum absolute score improvement required to promote (default: 0; floor 1e-9)
+      --min-rel-delta FLOAT        minimum relative score improvement fraction required to promote (e.g. 0.003 for 0.3%)
+      --max-keep-bytes N           reject submissions whose combined keep file size exceeds N bytes
+      --exclude PAT                extra relative path or glob pattern excluded from workspace snapshot (repeatable; .gitignore honored automatically)
       --direction DIR              fix minimize or maximize (also --min or --max)
       --unit NAME                  metric unit label (e.g., cycles, avgEdge)
       --hint-first-leg             generate a stretch target on leg 1 as well (useful when starting from pre-optimized seeds)
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
+      --heldout                    for `nanoclimb eval`: also run --heldout-eval and report heldout_passed
       --no-apply                   do not copy new record submissions back into workspace
       --reinit                     re-initialize .nanoclimb/plan.json even if it already exists
   -y, --yes                        start optimization legs immediately after setup without prompting
@@ -214,6 +227,36 @@ impl ParsedArgs {
                     .map_err(|err| Error::Usage(format!("--{name} {raw:?}: {err}")))
             })
             .transpose()
+    }
+
+    fn parse_non_negative_f64(&self, name: &str) -> Result<Option<f64>> {
+        let Some(raw) = self.one(name)? else {
+            return Ok(None);
+        };
+        let parsed = raw
+            .parse::<f64>()
+            .map_err(|err| Error::Usage(format!("--{name} {raw:?}: {err}")))?;
+        if !parsed.is_finite() || parsed < 0.0 {
+            return Err(Error::Usage(format!(
+                "--{name} must be a finite number >= 0, got {raw:?}"
+            )));
+        }
+        Ok(Some(parsed))
+    }
+
+    fn parse_eval_concurrency(&self) -> Result<usize> {
+        let explicit = self.parse_u32("eval-concurrency")?;
+        if self.flag("eval-serial") {
+            if let Some(n) = explicit
+                && n != 1
+            {
+                return Err(Error::Usage(
+                    "cannot combine --eval-serial with --eval-concurrency != 1".to_owned(),
+                ));
+            }
+            return Ok(1);
+        }
+        Ok(usize::try_from(explicit.unwrap_or(0)).unwrap_or(0))
     }
 
     fn parse_u8_range(&self, name: &str, default: u8, max_val: u8) -> Result<u8> {
@@ -356,6 +399,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "referee-thinking",
         "nc-arg",
         "workers",
+        "eval-concurrency",
         "swarm-mode",
         "seed-dir",
         "leg-usd",
@@ -366,6 +410,12 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "context-window",
         "keep",
         "eval",
+        "heldout-eval",
+        "heldout-timeout",
+        "min-abs-delta",
+        "min-rel-delta",
+        "max-keep-bytes",
+        "exclude",
         "direction",
         "unit",
         "eval-timeout",
@@ -386,6 +436,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "code-mode",
         "no-codesign",
         "codesign",
+        "eval-serial",
     ]
 }
 
@@ -399,6 +450,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "code-mode",
         "no-codesign",
         "codesign",
+        "eval-serial",
     ]
 }
 
@@ -441,6 +493,15 @@ fn cmd_run(parsed: &ParsedArgs, err_out: &mut dyn Write) -> Result<()> {
     }
     let (workspace, state_dir) = resolve_paths(parsed)?;
     let mut plan = load_plan(&state_dir)?;
+    if apply_runtime_plan_overrides(parsed, &mut plan)? {
+        plan.validate()?;
+        write_json_atomic(&state_dir.join("plan.json"), &plan)?;
+    }
+    let mut state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
+    execute_legs(parsed, &workspace, &state_dir, &plan, &mut state, err_out)
+}
+
+fn apply_runtime_plan_overrides(parsed: &ParsedArgs, plan: &mut Plan) -> Result<bool> {
     let mut plan_changed = false;
     if parsed.flag("hint-first-leg") && !plan.hint_first_leg {
         plan.hint_first_leg = true;
@@ -453,12 +514,47 @@ fn cmd_run(parsed: &ParsedArgs, err_out: &mut dyn Write) -> Result<()> {
             plan_changed = true;
         }
     }
-    if plan_changed {
-        plan.validate()?;
-        write_json_atomic(&state_dir.join("plan.json"), &plan)?;
+    if let Some(raw_heldout) = parsed.one("heldout-eval")? {
+        let trimmed = raw_heldout.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(Error::Usage("--heldout-eval must not be empty".to_owned()));
+        }
+        if plan.heldout_eval_command.as_deref() != Some(trimmed.as_str()) {
+            plan.heldout_eval_command = Some(trimmed);
+            plan_changed = true;
+        }
     }
-    let mut state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
-    execute_legs(parsed, &workspace, &state_dir, &plan, &mut state, err_out)
+    if let Some(heldout_timeout) = parsed.parse_opt_u64("heldout-timeout")? {
+        if heldout_timeout == 0 {
+            return Err(Error::Usage("--heldout-timeout must be >= 1".to_owned()));
+        }
+        if plan.heldout_timeout_secs != Some(heldout_timeout) {
+            plan.heldout_timeout_secs = Some(heldout_timeout);
+            plan_changed = true;
+        }
+    }
+    if let Some(min_abs) = parsed.parse_non_negative_f64("min-abs-delta")?
+        && (plan.min_abs_delta - min_abs).abs() > f64::EPSILON
+    {
+        plan.min_abs_delta = min_abs;
+        plan_changed = true;
+    }
+    if let Some(min_rel) = parsed.parse_non_negative_f64("min-rel-delta")?
+        && (plan.min_rel_delta - min_rel).abs() > f64::EPSILON
+    {
+        plan.min_rel_delta = min_rel;
+        plan_changed = true;
+    }
+    if let Some(max_bytes) = parsed.parse_opt_u64("max-keep-bytes")? {
+        if max_bytes == 0 {
+            return Err(Error::Usage("--max-keep-bytes must be >= 1".to_owned()));
+        }
+        if plan.max_keep_bytes != Some(max_bytes) {
+            plan.max_keep_bytes = Some(max_bytes);
+            plan_changed = true;
+        }
+    }
+    Ok(plan_changed)
 }
 
 fn cmd_auto(
@@ -483,19 +579,7 @@ fn cmd_auto(
         let state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
         (plan, state)
     };
-    let mut plan_changed = false;
-    if parsed.flag("hint-first-leg") && !plan.hint_first_leg {
-        plan.hint_first_leg = true;
-        plan_changed = true;
-    }
-    if let Some(raw_budget) = parsed.one("budget-usd")? {
-        let cap = parse_positive_usd("budget-usd", &raw_budget)?;
-        if plan.total_budget_usd != Some(cap) {
-            plan.total_budget_usd = Some(cap);
-            plan_changed = true;
-        }
-    }
-    if plan_changed {
+    if apply_runtime_plan_overrides(parsed, &mut plan)? {
         plan.validate()?;
         write_json_atomic(&state_dir.join("plan.json"), &plan)?;
     }
@@ -519,6 +603,22 @@ fn execute_setup(
     let extra_nc_args = parsed.collect_nc_args()?;
     let keep_override = parsed.many("keep");
     let eval_override = parsed.one("eval")?;
+    let heldout_eval_override = parsed.one("heldout-eval")?;
+    let heldout_timeout_secs = parsed.parse_opt_u64("heldout-timeout")?;
+    if heldout_timeout_secs == Some(0) {
+        return Err(Error::Usage("--heldout-timeout must be >= 1".to_owned()));
+    }
+    let min_abs_delta = parsed
+        .parse_non_negative_f64("min-abs-delta")?
+        .unwrap_or(0.0);
+    let min_rel_delta = parsed
+        .parse_non_negative_f64("min-rel-delta")?
+        .unwrap_or(0.0);
+    let max_keep_bytes = parsed.parse_opt_u64("max-keep-bytes")?;
+    if max_keep_bytes == Some(0) {
+        return Err(Error::Usage("--max-keep-bytes must be >= 1".to_owned()));
+    }
+    let exclude = parsed.many("exclude");
     let direction_override = parsed.direction_override()?;
     let unit_override = parsed.one("unit")?;
     let hint_first_override = parsed.flag("hint-first-leg").then_some(true);
@@ -545,6 +645,12 @@ fn execute_setup(
             goal: goal_opt,
             keep_override: &keep_override,
             eval_override: eval_override.as_deref(),
+            heldout_eval_override: heldout_eval_override.as_deref(),
+            heldout_timeout_secs,
+            min_abs_delta,
+            min_rel_delta,
+            max_keep_bytes,
+            exclude: &exclude,
             direction_override,
             unit_override: unit_override.as_deref(),
             hint_first_leg_override: hint_first_override,
@@ -580,6 +686,7 @@ fn execute_legs(
     if workers == 0 {
         return Err(Error::Usage("--workers must be at least 1".to_owned()));
     }
+    let eval_concurrency = parsed.parse_eval_concurrency()?;
     let swarm_mode = match parsed.one("swarm-mode")? {
         Some(raw) => SwarmMode::parse(&raw)?,
         None => SwarmMode::Greedy,
@@ -630,6 +737,7 @@ fn execute_legs(
             referee_thinking: Some(referee_thinking.as_str()),
             extra_nc_args: &extra_nc_args,
             workers,
+            eval_concurrency,
             swarm_mode,
             seed_dirs: &seed_dirs,
             max_legs,
@@ -659,7 +767,7 @@ fn parse_positive_usd(flag_name: &str, raw: &str) -> Result<NanoUsd> {
 }
 
 fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
-    parsed.allow(&["cd", "state-dir", "eval-timeout"], &["best"])?;
+    parsed.allow(&["cd", "state-dir", "eval-timeout"], &["best", "heldout"])?;
     if parsed.words.len() > 1 {
         return Err(Error::Usage(
             "`nanoclimb eval` takes no positional arguments (evaluates workspace or --best)"
@@ -677,15 +785,38 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
     } else {
         workspace
     };
-    let outcome = evaluate_clean(
+    let outcome = evaluate_clean_with_gate(
         &state_dir.join("base"),
         &candidate_dir,
         &plan.keep,
         &plan.eval_command,
         &state_dir.join("scratch").join("cli-eval"),
         timeout,
+        plan.max_keep_bytes,
+        None,
+        None,
     )?;
-    let report = json!({
+    let heldout_outcome = if parsed.flag("heldout") {
+        if let Some(ref heldout_cmd) = plan.heldout_eval_command {
+            Some(verify_heldout_clean(
+                &state_dir.join("base"),
+                &candidate_dir,
+                &plan.keep,
+                heldout_cmd,
+                &state_dir.join("scratch").join("cli-heldout"),
+                plan.effective_heldout_timeout_secs(),
+                None,
+                None,
+            )?)
+        } else {
+            return Err(Error::Usage(
+                "--heldout requested but plan.json has no heldout_eval_command".to_owned(),
+            ));
+        }
+    } else {
+        None
+    };
+    let mut report = json!({
         "score": outcome.score,
         "formatted_score": format_score(outcome.score),
         "unit": plan.unit,
@@ -693,6 +824,15 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "duration_ms": outcome.duration_ms,
         "source": if parsed.flag("best") { "best" } else { "workspace" },
     });
+    if let Some(ho) = heldout_outcome
+        && let Some(obj) = report.as_object_mut()
+    {
+        obj.insert("heldout_passed".to_owned(), json!(ho.passed));
+        obj.insert("heldout_duration_ms".to_owned(), json!(ho.duration_ms));
+        if let Some(hscore) = ho.score {
+            obj.insert("heldout_score".to_owned(), json!(hscore));
+        }
+    }
     let text = serde_json::to_string_pretty(&report)
         .map_err(|err| Error::json("serialize eval report", err))?;
     writeln!(out, "{text}").map_err(|err| Error::io("write eval report", Path::new("stdout"), err))
@@ -729,6 +869,10 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "leg_safety_budget_usd": plan.leg_budget_usd,
         "total_budget_usd": plan.total_budget_usd,
         "total_spent_usd": state.total_spent_usd,
+        "heldout_eval_enabled": plan.heldout_eval_command.is_some(),
+        "min_abs_delta": plan.min_abs_delta,
+        "min_rel_delta": plan.min_rel_delta,
+        "max_keep_bytes": plan.max_keep_bytes,
         "islands": state.islands,
         "completed_legs": state.completed_legs,
     });

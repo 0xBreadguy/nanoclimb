@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -21,20 +21,133 @@ use crate::{
     plan::{Direction, format_score},
     workspace::{
         copy_clean_tree, make_tree_owner_writable, overlay_keep_files, remove_tree_force,
-        set_readonly_file, validate_keep_path, write_json_atomic,
+        set_readonly_file, total_keep_bytes, validate_keep_path, write_json_atomic,
     },
 };
 
 const POLL_INTERVAL_MS: u64 = 25;
 const KILL_GRACE_MS: u64 = 1_500;
+const DESCENDANT_GRACE_MS: u64 = 150;
 const OUTPUT_TAIL_CHARS_MAX: usize = 1_200;
 static VERIFY_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded host-side concurrency semaphore for clean evaluations (e.g. `--eval-concurrency 1`
+/// / `--eval-serial` on GPU or exclusive-hardware benchmarks).
+pub(crate) struct EvalSemaphore {
+    max_concurrent: usize,
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+pub(crate) struct EvalPermit {
+    sem: Arc<EvalSemaphore>,
+}
+
+impl EvalSemaphore {
+    pub(crate) fn new(max_concurrent: usize) -> Option<Arc<Self>> {
+        if max_concurrent == 0 {
+            return None;
+        }
+        Some(Arc::new(Self {
+            max_concurrent,
+            state: Mutex::new(0),
+            cvar: Condvar::new(),
+        }))
+    }
+
+    pub(crate) fn acquire(self: &Arc<Self>, cancel: Option<&AtomicBool>) -> Option<EvalPermit> {
+        let mut active = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return None;
+            }
+            if *active < self.max_concurrent {
+                *active += 1;
+                return Some(EvalPermit {
+                    sem: Arc::clone(self),
+                });
+            }
+            if cancel.is_some() {
+                let (guard, _) = self
+                    .cvar
+                    .wait_timeout(active, Duration::from_millis(POLL_INTERVAL_MS))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                active = guard;
+            } else {
+                active = self
+                    .cvar
+                    .wait(active)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+impl Drop for EvalPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .sem
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.sem.cvar.notify_one();
+    }
+}
+
+/// RAII guard ensuring a spawned subprocess group is always terminated and reaped on early exit.
+pub(crate) struct ChildGroupGuard {
+    child: Option<Child>,
+}
+
+impl ChildGroupGuard {
+    pub(crate) const fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    pub(crate) const fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child guard still active")
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            terminate_process_group(&mut child);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct EvalOutcome {
     pub(crate) score: f64,
     pub(crate) duration_ms: u64,
     pub(crate) output_tail: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldoutOutcome {
+    pub(crate) passed: bool,
+    pub(crate) score: Option<f64>,
+    pub(crate) duration_ms: u64,
+}
+
+/// Host-only evaluation policy kept strictly in host memory (never serialized inside `leg_root`).
+#[derive(Clone, Default)]
+pub(crate) struct HostEvalPolicy {
+    pub(crate) heldout_eval_command: Option<String>,
+    pub(crate) heldout_timeout_secs: u64,
+    pub(crate) min_abs_delta: f64,
+    pub(crate) min_rel_delta: f64,
+    pub(crate) max_keep_bytes: Option<u64>,
+    pub(crate) eval_semaphore: Option<Arc<EvalSemaphore>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -59,6 +172,8 @@ pub struct LoggedEvalEvent {
     pub improved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_passed: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -84,18 +199,51 @@ pub struct PoolEvalEvent {
     pub pool_committed_usd: NanoUsd,
     pub slot_inflight_usd: NanoUsd,
     pub pool_live_usd: NanoUsd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_passed: Option<bool>,
 }
 
-pub(crate) fn evaluate_clean(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal evaluation helper taking explicit host gate parameters"
+)]
+pub(crate) fn evaluate_clean_with_gate(
     base_snapshot: &Path,
     candidate_source: &Path,
     keep: &[String],
     eval_command: &str,
     scratch_parent: &Path,
     timeout_secs: u64,
+    max_keep_bytes: Option<u64>,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<EvalOutcome> {
     assert_ne!(keep.len(), 0);
     assert!(timeout_secs >= 1);
+    if let Some(limit) = max_keep_bytes {
+        let size = total_keep_bytes(candidate_source, keep)?;
+        if size > limit {
+            return Err(Error::EvalFailed {
+                code: None,
+                detail: format!(
+                    "submission size {size} bytes exceeds --max-keep-bytes limit ({limit} bytes)"
+                ),
+            });
+        }
+    }
+    let _permit = match eval_semaphore {
+        Some(sem) => match sem.acquire(cancel) {
+            Some(permit) => Some(permit),
+            None => {
+                return Err(Error::EvalFailed {
+                    code: None,
+                    detail: "evaluation cancelled while waiting for eval concurrency slot"
+                        .to_owned(),
+                });
+            }
+        },
+        None => None,
+    };
     fs::create_dir_all(scratch_parent)
         .map_err(|err| Error::io("create verify scratch parent", scratch_parent, err))?;
     let seq = VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -120,10 +268,133 @@ pub(crate) fn evaluate_clean(
         drop(remove_tree_force(&eval_tmp_dir));
         return Err(err);
     }
-    let run_result = run_eval_command(&verify_dir, &eval_tmp_dir, eval_command, timeout_secs);
+    let run_result = run_eval_command(
+        &verify_dir,
+        &eval_tmp_dir,
+        eval_command,
+        timeout_secs,
+        false,
+        cancel,
+    );
     drop(remove_tree_force(&verify_dir));
     drop(remove_tree_force(&eval_tmp_dir));
     run_result
+}
+
+/// Runs the host-only hidden held-out verification command in an isolated clean tree.
+/// Exit code `0` means PASS (numeric score optional); non-zero or timeout means FAIL.
+/// Never returns stdout/stderr text so held-out diagnostics cannot leak into worker output.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal heldout verifier taking explicit host gate parameters"
+)]
+pub(crate) fn verify_heldout_clean(
+    base_snapshot: &Path,
+    candidate_source: &Path,
+    keep: &[String],
+    heldout_command: &str,
+    scratch_parent: &Path,
+    timeout_secs: u64,
+    eval_semaphore: Option<&Arc<EvalSemaphore>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HeldoutOutcome> {
+    assert_ne!(keep.len(), 0);
+    assert!(timeout_secs >= 1);
+    let _permit = match eval_semaphore {
+        Some(sem) => match sem.acquire(cancel) {
+            Some(permit) => Some(permit),
+            None => {
+                return Ok(HeldoutOutcome {
+                    passed: false,
+                    score: None,
+                    duration_ms: 0,
+                });
+            }
+        },
+        None => None,
+    };
+    fs::create_dir_all(scratch_parent)
+        .map_err(|err| Error::io("create heldout scratch parent", scratch_parent, err))?;
+    let seq = VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let verify_dir = scratch_parent.join(format!("heldout-{pid}-{seq}"));
+    let eval_tmp_dir = scratch_parent.join(format!("heldout-tmp-{pid}-{seq}"));
+    if verify_dir.exists() {
+        remove_tree_force(&verify_dir)?;
+    }
+    if eval_tmp_dir.exists() {
+        remove_tree_force(&eval_tmp_dir)?;
+    }
+    fs::create_dir_all(&eval_tmp_dir)
+        .map_err(|err| Error::io("create heldout tmp dir", &eval_tmp_dir, err))?;
+    let stage_result = (|| -> Result<()> {
+        copy_clean_tree(base_snapshot, &verify_dir, None)?;
+        make_tree_owner_writable(&verify_dir);
+        overlay_keep_files(candidate_source, &verify_dir, keep)
+    })();
+    if let Err(err) = stage_result {
+        drop(remove_tree_force(&verify_dir));
+        drop(remove_tree_force(&eval_tmp_dir));
+        return Err(err);
+    }
+    let res = run_heldout_command(
+        &verify_dir,
+        &eval_tmp_dir,
+        heldout_command,
+        timeout_secs,
+        cancel,
+    );
+    drop(remove_tree_force(&verify_dir));
+    drop(remove_tree_force(&eval_tmp_dir));
+    res
+}
+
+fn run_heldout_command(
+    verify_dir: &Path,
+    eval_tmp_dir: &Path,
+    heldout_command: &str,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<HeldoutOutcome> {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(heldout_command)
+        .current_dir(verify_dir)
+        .env("NANOCLIMB_VERIFY", "1")
+        .env("NANOCLIMB_HELDOUT", "1")
+        .env("NC_CLIMB_VERIFY", "1")
+        .env("GIT_CEILING_DIRECTORIES", verify_dir)
+        .env("TMPDIR", eval_tmp_dir)
+        .env("TMP", eval_tmp_dir)
+        .env("TEMP", eval_tmp_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_group(&mut command);
+    let started = Instant::now();
+    let child = command
+        .spawn()
+        .map_err(|err| Error::io("spawn heldout evaluator shell", verify_dir, err))?;
+    let mut guard = ChildGroupGuard::new(child);
+    let stdout_handle = spawn_pipe_reader(guard.child_mut().stdout.take());
+    let stderr_handle = spawn_pipe_reader(guard.child_mut().stderr.take());
+    let deadline = Duration::from_secs(timeout_secs);
+    let status = wait_with_deadline(guard.child_mut(), started, deadline, cancel)?;
+    if status.is_some() {
+        terminate_process_group(guard.child_mut());
+        guard.disarm();
+    }
+    let stdout = join_pipe_reader(stdout_handle);
+    let _stderr = join_pipe_reader(stderr_handle);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let passed = status.is_some_and(|st| st.success());
+    let score = if passed { parse_score(&stdout) } else { None };
+    Ok(HeldoutOutcome {
+        passed,
+        score,
+        duration_ms,
+    })
 }
 
 fn run_eval_command(
@@ -131,6 +402,8 @@ fn run_eval_command(
     eval_tmp_dir: &Path,
     eval_command: &str,
     timeout_secs: u64,
+    is_heldout: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<EvalOutcome> {
     let mut command = Command::new("/bin/sh");
     command
@@ -146,23 +419,36 @@ fn run_eval_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if is_heldout {
+        command.env("NANOCLIMB_HELDOUT", "1");
+    }
     configure_process_group(&mut command);
     let started = Instant::now();
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|err| Error::io("spawn evaluator shell", verify_dir, err))?;
-    let stdout_handle = spawn_pipe_reader(child.stdout.take());
-    let stderr_handle = spawn_pipe_reader(child.stderr.take());
+    let mut guard = ChildGroupGuard::new(child);
+    let stdout_handle = spawn_pipe_reader(guard.child_mut().stdout.take());
+    let stderr_handle = spawn_pipe_reader(guard.child_mut().stderr.take());
     let deadline = Duration::from_secs(timeout_secs);
-    let status = wait_with_deadline(&mut child, started, deadline)?;
+    let status = wait_with_deadline(guard.child_mut(), started, deadline, cancel)?;
+    if status.is_some() {
+        terminate_process_group(guard.child_mut());
+        guard.disarm();
+    }
     let stdout = join_pipe_reader(stdout_handle);
     let stderr = join_pipe_reader(stderr_handle);
     let combined = combine_output(&stdout, &stderr);
     let tail = tail_chars(&combined, OUTPUT_TAIL_CHARS_MAX);
     let Some(status) = status else {
+        let reason = if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            "cancelled".to_owned()
+        } else {
+            format!("timed out after {timeout_secs}s\n{tail}")
+        };
         return Err(Error::EvalFailed {
             code: None,
-            detail: format!("timed out after {timeout_secs}s\n{tail}"),
+            detail: reason,
         });
     };
     if !status.success() {
@@ -187,6 +473,7 @@ fn wait_with_deadline(
     child: &mut Child,
     started: Instant,
     deadline: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<std::process::ExitStatus>> {
     loop {
         if let Some(status) = child
@@ -195,7 +482,8 @@ fn wait_with_deadline(
         {
             return Ok(Some(status));
         }
-        if started.elapsed() >= deadline {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) || started.elapsed() >= deadline
+        {
             terminate_process_group(child);
             return Ok(None);
         }
@@ -306,6 +594,17 @@ pub(crate) fn configure_process_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn configure_process_group(_command: &mut Command) {}
 
+#[cfg(unix)]
+fn process_group_alive(group_arg: &str) -> bool {
+    Command::new("/bin/kill")
+        .args(["-s", "0", "--", group_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 pub(crate) fn terminate_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -319,12 +618,36 @@ pub(crate) fn terminate_process_group(child: &mut Child) {
                 .stderr(Stdio::null())
                 .status(),
         );
+        let mut leader_exited = false;
         let grace_start = Instant::now();
         while grace_start.elapsed() < Duration::from_millis(KILL_GRACE_MS) {
             if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+                leader_exited = true;
+                break;
             }
             thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+        if leader_exited {
+            // Reap any surviving grandchildren in the same process group so background
+            // subshells or eval helpers cannot outlive the leader.
+            if process_group_alive(&group_arg) {
+                let desc_start = Instant::now();
+                while desc_start.elapsed() < Duration::from_millis(DESCENDANT_GRACE_MS) {
+                    if !process_group_alive(&group_arg) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+                }
+                drop(
+                    Command::new("/bin/kill")
+                        .args(["-s", "KILL", "--", &group_arg])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status(),
+                );
+            }
+            return;
         }
         drop(
             Command::new("/bin/kill")
@@ -379,7 +702,9 @@ pub(crate) fn run_worker_eval(
         &work_dir,
         leg_root,
         &spec,
+        &HostEvalPolicy::default(),
         candidate_override,
+        None,
         None,
     )?;
     if !stdout_txt.is_empty() {
@@ -390,13 +715,19 @@ pub(crate) fn run_worker_eval(
         .map_err(|err| Error::io("write eval summary", Path::new("stderr"), err))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal IPC evaluation entry point with explicit host policy and cancel hook"
+)]
 fn execute_worker_eval_against_dirs(
     base_dir: &Path,
     work_dir: &Path,
     checkpoint_root: &Path,
     spec: &WorkerEvalSpec,
+    policy: &HostEvalPolicy,
     candidate_override: Option<&Path>,
     pool_logger: Option<&PoolEvalLogger>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(String, String)> {
     let scratch_dir = checkpoint_root.join("verify_tmp");
     let staged_override = if let Some(raw_cand) = candidate_override {
@@ -406,18 +737,34 @@ fn execute_worker_eval_against_dirs(
             &scratch_dir,
             &spec.keep,
         )?)
+    } else if policy.heldout_eval_command.is_some() {
+        // Snapshot immutable keep files before primary eval so primary eval, held-out gate, and
+        // checkpointing always verify the exact same bytes (no TOCTOU if work_dir changes).
+        let seq = VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let snap_dir = scratch_dir.join(format!("cand-snap-{}-{seq}", std::process::id()));
+        remove_tree_force(&snap_dir)?;
+        fs::create_dir_all(&snap_dir)
+            .map_err(|err| Error::io("create candidate snapshot dir", &snap_dir, err))?;
+        if let Err(err) = overlay_keep_files(work_dir, &snap_dir, &spec.keep) {
+            drop(remove_tree_force(&snap_dir));
+            return Err(err);
+        }
+        Some(snap_dir)
     } else {
         None
     };
     let candidate_source = staged_override.as_deref().unwrap_or(work_dir);
 
-    let eval_res = evaluate_clean(
+    let eval_res = evaluate_clean_with_gate(
         base_dir,
         candidate_source,
         &spec.keep,
         &spec.eval_command,
         &scratch_dir,
         spec.timeout_secs,
+        policy.max_keep_bytes,
+        policy.eval_semaphore.as_ref(),
+        cancel,
     );
     let outcome = match eval_res {
         Ok(ok) => ok,
@@ -438,13 +785,60 @@ fn execute_worker_eval_against_dirs(
     } else {
         format!(" {}", spec.unit)
     };
+
+    // Snapshot candidate files before running an optional held-out verification outside the
+    // checkpoint lock so we never hold the file lock across a slow held-out check and never lose
+    // the candidate if the worker edits `work_dir` concurrently.
+    let beats_preview = leg_score_beats_existing(checkpoint_root, spec, policy, outcome.score);
+    let heldout_result = if beats_preview && let Some(ref heldout_cmd) = policy.heldout_eval_command
+    {
+        let heldout_timeout = if policy.heldout_timeout_secs > 0 {
+            policy.heldout_timeout_secs
+        } else {
+            spec.timeout_secs
+        };
+        let res = verify_heldout_clean(
+            base_dir,
+            candidate_source,
+            &spec.keep,
+            heldout_cmd,
+            &scratch_dir,
+            heldout_timeout,
+            policy.eval_semaphore.as_ref(),
+            cancel,
+        );
+        match res {
+            Ok(ho) => Some(ho.passed),
+            Err(_) => Some(false),
+        }
+    } else {
+        None
+    };
+
     let improved = {
         let _lock = acquire_leg_checkpoint_lock(checkpoint_root);
-        let res = maybe_checkpoint_leg_best(checkpoint_root, candidate_source, spec, outcome.score);
+        let res = if heldout_result == Some(false) {
+            Ok(false)
+        } else {
+            maybe_checkpoint_leg_best(
+                checkpoint_root,
+                candidate_source,
+                spec,
+                policy,
+                outcome.score,
+            )
+        };
         if let Ok(imp) = res {
-            append_eval_event(checkpoint_root, spec, outcome.score, imp);
+            append_eval_event(checkpoint_root, spec, outcome.score, imp, heldout_result);
             if let Some(pl) = pool_logger {
-                append_pool_eval_event(pl, spec, outcome.score, imp, outcome.duration_ms);
+                append_pool_eval_event(
+                    pl,
+                    spec,
+                    outcome.score,
+                    imp,
+                    outcome.duration_ms,
+                    heldout_result,
+                );
             }
         }
         res
@@ -453,7 +847,9 @@ fn execute_worker_eval_against_dirs(
         drop(remove_tree_force(stage));
     }
     let improved = improved?;
-    let tag = if improved {
+    let tag = if heldout_result == Some(false) {
+        " (not promoted: failed hidden verification)"
+    } else if improved {
         " (new session best — checkpointed)"
     } else {
         ""
@@ -488,6 +884,7 @@ pub(crate) struct WorkerEvalServer {
     ipc_dir: PathBuf,
     stopped: Arc<AtomicBool>,
     join_handle: Option<thread::JoinHandle<()>>,
+    handler_handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 }
 
 impl WorkerEvalServer {
@@ -496,6 +893,7 @@ impl WorkerEvalServer {
         leg_root: &Path,
         host_leg_dir: PathBuf,
         mut spec: WorkerEvalSpec,
+        policy: HostEvalPolicy,
         pool_logger: Option<PoolEvalLogger>,
     ) -> Result<(Self, PathBuf)> {
         if spec.started_unix_ms == 0 {
@@ -534,9 +932,13 @@ impl WorkerEvalServer {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_flag = Arc::clone(&stopped);
+        let handler_handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let handles_loop = Arc::clone(&handler_handles);
         let work_dir = leg_root.join("work");
         let ipc_loop_dir = ipc_dir.clone();
         let spec_arc = Arc::new(spec);
+        let policy_arc = Arc::new(policy);
 
         let join_handle = thread::spawn(move || {
             while !stopped_flag.load(Ordering::Acquire) {
@@ -566,8 +968,10 @@ impl WorkerEvalServer {
                         let ipc_c = ipc_loop_dir.clone();
                         let host_c = host_leg_dir.clone();
                         let spec_c = Arc::clone(&spec_arc);
+                        let policy_c = Arc::clone(&policy_arc);
                         let pl_c = pool_logger.clone();
-                        thread::spawn(move || {
+                        let cancel_c = Arc::clone(&stopped_flag);
+                        let handle = thread::spawn(move || {
                             handle_ipc_eval_request(
                                 &claim_path,
                                 &base_c,
@@ -575,9 +979,16 @@ impl WorkerEvalServer {
                                 &ipc_c,
                                 &host_c,
                                 &spec_c,
+                                &policy_c,
                                 pl_c.as_ref(),
+                                &cancel_c,
                             );
                         });
+                        let mut guard = handles_loop
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.retain(|h| !h.is_finished());
+                        guard.push(handle);
                     }
                 }
                 if !dispatched {
@@ -591,6 +1002,7 @@ impl WorkerEvalServer {
                 ipc_dir,
                 stopped,
                 join_handle: Some(join_handle),
+                handler_handles,
             },
             bin_dir,
         ))
@@ -603,10 +1015,24 @@ impl Drop for WorkerEvalServer {
         if let Some(handle) = self.join_handle.take() {
             drop(handle.join());
         }
+        let handles = {
+            let mut guard = self
+                .handler_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            drop(handle.join());
+        }
         drop(remove_tree_force(&self.ipc_dir));
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal IPC request dispatcher with explicit host policy and cancel flag"
+)]
 fn handle_ipc_eval_request(
     claim_path: &Path,
     base_dir: &Path,
@@ -614,7 +1040,9 @@ fn handle_ipc_eval_request(
     ipc_dir: &Path,
     host_leg_dir: &Path,
     spec: &WorkerEvalSpec,
+    policy: &HostEvalPolicy,
     pool_logger: Option<&PoolEvalLogger>,
+    cancel: &AtomicBool,
 ) {
     let raw_bytes = fs::read(claim_path);
     drop(fs::remove_file(claim_path));
@@ -641,8 +1069,10 @@ fn handle_ipc_eval_request(
             work_dir,
             host_leg_dir,
             spec,
+            policy,
             cand_opt.as_deref(),
             pool_logger,
+            Some(cancel),
         ) {
             Ok((stdout, stderr)) => IpcEvalResponse {
                 ok: true,
@@ -882,7 +1312,13 @@ pub(crate) fn read_eval_events(leg_root: &Path) -> Vec<LoggedEvalEvent> {
         .collect()
 }
 
-fn append_eval_event(leg_root: &Path, spec: &WorkerEvalSpec, score: f64, improved: bool) {
+fn append_eval_event(
+    leg_root: &Path,
+    spec: &WorkerEvalSpec,
+    score: f64,
+    improved: bool,
+    heldout_passed: Option<bool>,
+) {
     let elapsed_secs = (spec.started_unix_ms > 0).then(|| {
         let elapsed_ms = current_unix_ms().saturating_sub(spec.started_unix_ms);
         #[expect(
@@ -897,6 +1333,7 @@ fn append_eval_event(leg_root: &Path, spec: &WorkerEvalSpec, score: f64, improve
         score,
         improved,
         elapsed_secs,
+        heldout_passed,
     }) && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
     {
         bytes.push(b'\n');
@@ -910,6 +1347,7 @@ fn append_pool_eval_event(
     score: f64,
     improved_leg: bool,
     eval_duration_ms: u64,
+    heldout_passed: Option<bool>,
 ) {
     let now_ms = current_unix_ms();
     let leg_elapsed_secs = (spec.started_unix_ms > 0).then(|| {
@@ -939,6 +1377,7 @@ fn append_pool_eval_event(
         pool_committed_usd: NanoUsd::from_nano(committed_nano),
         slot_inflight_usd: NanoUsd::from_nano(slot_nano),
         pool_live_usd: NanoUsd::from_nano(total_nano),
+        heldout_passed,
     };
     let _guard = pl
         .write_lock
@@ -952,21 +1391,37 @@ fn append_pool_eval_event(
     }
 }
 
+fn leg_score_beats_existing(
+    leg_root: &Path,
+    spec: &WorkerEvalSpec,
+    policy: &HostEvalPolicy,
+    score: f64,
+) -> bool {
+    let score_path = leg_root.join("best_score.json");
+    match fs::read(&score_path) {
+        Ok(bytes) => serde_json::from_slice::<SavedScore>(&bytes).map_or(true, |prev| {
+            spec.direction.is_better_with_floor(
+                score,
+                prev.score,
+                policy.min_abs_delta,
+                policy.min_rel_delta,
+            )
+        }),
+        Err(_) => true,
+    }
+}
+
 fn maybe_checkpoint_leg_best(
     leg_root: &Path,
     work_dir: &Path,
     spec: &WorkerEvalSpec,
+    policy: &HostEvalPolicy,
     score: f64,
 ) -> Result<bool> {
-    let score_path = leg_root.join("best_score.json");
-    let beats_existing = match fs::read(&score_path) {
-        Ok(bytes) => serde_json::from_slice::<SavedScore>(&bytes)
-            .map_or(true, |prev| spec.direction.is_better(score, prev.score)),
-        Err(_) => true,
-    };
-    if !beats_existing {
+    if !leg_score_beats_existing(leg_root, spec, policy, score) {
         return Ok(false);
     }
+    let score_path = leg_root.join("best_score.json");
     let best_dir = leg_root.join("best_candidate");
     fs::create_dir_all(&best_dir)
         .map_err(|err| Error::io("create leg best_candidate dir", &best_dir, err))?;

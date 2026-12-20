@@ -1,7 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 use serde::Serialize;
@@ -339,11 +340,26 @@ fn set_owner_writable_dir_impl(path: &Path) {
 }
 
 pub(crate) fn copy_clean_tree(from: &Path, to: &Path, state_dir: Option<&Path>) -> Result<()> {
+    copy_clean_tree_with_excludes(from, to, state_dir, &[], false)
+}
+
+pub(crate) fn copy_clean_tree_with_excludes(
+    from: &Path,
+    to: &Path,
+    state_dir: Option<&Path>,
+    extra_excludes: &[String],
+    respect_gitignore: bool,
+) -> Result<()> {
     assert_ne!(from.as_os_str(), "");
     assert_ne!(to.as_os_str(), "");
     fs::create_dir_all(to).map_err(|err| Error::io("create target directory", to, err))?;
     let excluded_abs = state_dir.and_then(|dir| fs::canonicalize(dir).ok());
-    let entries = scan_clean_entries(from, excluded_abs.as_deref())?;
+    let gitignored = if respect_gitignore {
+        collect_gitignored_paths(from)
+    } else {
+        BTreeSet::new()
+    };
+    let entries = scan_clean_entries(from, excluded_abs.as_deref(), extra_excludes, &gitignored)?;
     for (rel, kind) in &entries {
         write_entry(&from.join(rel), &to.join(rel), kind)?;
     }
@@ -356,9 +372,100 @@ pub(crate) fn copy_clean_tree(from: &Path, to: &Path, state_dir: Option<&Path>) 
     Ok(())
 }
 
+fn collect_gitignored_paths(root: &Path) -> BTreeSet<PathBuf> {
+    if !root.join(".git").exists() {
+        return BTreeSet::new();
+    }
+    let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return BTreeSet::new();
+    };
+    if !output.status.success() {
+        return BTreeSet::new();
+    }
+    let mut ignored = BTreeSet::new();
+    for raw in output.stdout.split(|&byte| byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(raw);
+        let trimmed = text.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            ignored.insert(PathBuf::from(trimmed));
+        }
+    }
+    ignored
+}
+
+fn matches_extra_exclude(rel: &Path, name: &str, patterns: &[String]) -> bool {
+    let rel_str = rel.to_string_lossy();
+    let rel_norm = rel_str.replace('\\', "/");
+    for raw in patterns {
+        let pat = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('/') {
+            if rel_norm == pat || rel_norm.starts_with(&format!("{pat}/")) {
+                return true;
+            }
+        } else if simple_glob_match(pat, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut remainder = text;
+    if let Some(&first) = parts.first()
+        && !first.is_empty()
+    {
+        let Some(after) = remainder.strip_prefix(first) else {
+            return false;
+        };
+        remainder = after;
+    }
+    let last_idx = parts.len().saturating_sub(1);
+    for &part in parts.iter().take(last_idx).skip(1) {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(pos) = remainder.find(part) else {
+            return false;
+        };
+        remainder = &remainder[pos + part.len()..];
+    }
+    if let Some(&last) = parts.last()
+        && !last.is_empty()
+    {
+        return remainder.ends_with(last);
+    }
+    true
+}
+
 fn scan_clean_entries(
     root: &Path,
     excluded_abs: Option<&Path>,
+    extra_excludes: &[String],
+    gitignored: &BTreeSet<PathBuf>,
 ) -> Result<BTreeMap<PathBuf, EntryKind>> {
     let mut found = BTreeMap::new();
     let mut pending = vec![(PathBuf::new(), 0_usize)];
@@ -383,6 +490,11 @@ fn scan_clean_entries(
                 continue;
             }
             let child_rel = relative.join(&name);
+            if gitignored.contains(&child_rel)
+                || matches_extra_exclude(&child_rel, &name_str, extra_excludes)
+            {
+                continue;
+            }
             let kind = classify_entry(&full)?;
             if matches!(kind, EntryKind::Directory(_)) {
                 pending.push((child_rel.clone(), depth + 1));
@@ -516,6 +628,25 @@ pub(crate) fn hash_keep_files(root: &Path, keep: &[String]) -> Result<u64> {
         }
     }
     Ok(hash)
+}
+
+/// Computes the combined byte size across all `keep` submission files.
+pub(crate) fn total_keep_bytes(root: &Path, keep: &[String]) -> Result<u64> {
+    let mut total = 0_u64;
+    for raw in keep {
+        let rel = validate_keep_path(raw)?;
+        let path = root.join(&rel);
+        let meta = fs::metadata(&path)
+            .map_err(|err| Error::io("stat keep submission file", &path, err))?;
+        if !meta.is_file() {
+            return Err(Error::PlanInvalid(format!(
+                "submission path must be a regular file: {}",
+                rel.display()
+            )));
+        }
+        total = total.saturating_add(meta.len());
+    }
+    Ok(total)
 }
 
 /// Removes `root` and all descendants, making read-only entries writable first.

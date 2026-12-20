@@ -124,6 +124,8 @@ usage:
 | `--direct-tools` / `--code-mode` | `--direct-tools` | Offer `Edit,Write,Read,Bash` natively vs. `nanocode` JS Code-Mode |
 | `--no-codesign` / `--codesign` | `--no-codesign` | Strip `nanocode` one-shot SWE prompt & wrap-up nudges vs. keeping `codesign` mode |
 | `--workers N` | `1` | Parallel worker slots (`>1` runs asynchronous greedy global-best swarm) |
+| `--eval-concurrency N` | `0` (unlimited) | Max concurrent clean evaluations across workers (`1` = strict serial) |
+| `--eval-serial` | `false` | Shorthand for `--eval-concurrency 1` (exclusive GPU / hardware-timing evals) |
 | `--swarm-mode MODE` | `greedy` | `greedy` (shared global best + mid-leg promotion) or `isolated` (independent chains) |
 | `--seed-dir DIR` | — | Verify and seed worker slot lineages from external checkpoint directories (repeatable) |
 | `--budget-usd USD` | — | Total USD cap across all legs (persisted to `plan.json`; hot-editable mid-run) |
@@ -133,6 +135,12 @@ usage:
 | `--referee-interval-secs S` | `720` | Max quiet wall-clock seconds between referee checks (`0` disables wall-clock fallback) |
 | `--keep PATH` | Setup Agent | Relative submission file path preserved across resets (repeatable) |
 | `--eval CMD` | Setup Agent | Read-only evaluator command (must exit `0` and print `NANOCLIMB_SCORE=<num>`, `SCORE: <num>`, JSON `{"score": <num>}`, or a trailing finite number) |
+| `--heldout-eval CMD` | — | Host-only opaque promotion gate command (exit `0` = pass; never exposed to workers) |
+| `--heldout-timeout S` | `--eval-timeout` | Per-heldout-evaluation timeout in seconds |
+| `--min-abs-delta F` | `0` (`1e-9` floor) | Minimum absolute score improvement required to promote |
+| `--min-rel-delta F` | `0` | Minimum relative score improvement fraction required to promote (e.g. `0.003` for `0.3%`) |
+| `--max-keep-bytes N` | — | Reject submissions whose combined `--keep` file size exceeds `N` bytes |
+| `--exclude PAT` | `.gitignore` | Extra relative path or glob excluded from workspace snapshot (repeatable; `.gitignore` honored automatically) |
 | `--min` / `--max` | Setup Agent | Optimization direction (`--direction minimize\|maximize`) |
 | `--unit NAME` | `""` | Metric unit label for prompts and telemetry (e.g. `cycles`, `avgEdge`) |
 | `--hint-first-leg` | `false` | Emit a numeric stretch target on Leg 1 as well (recommended for pre-optimized seeds) |
